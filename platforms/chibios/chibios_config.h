@@ -26,6 +26,11 @@
 #    include "xhal_compatibility.h"
 #endif
 
+#if defined(MCU_WCH)
+// The realtime counter is the core SysTick, clocked like the CPU.
+#    define CPU_CLOCK CH32_HCLK
+#endif
+
 #if defined(MCU_RP)
 #    define CPU_CLOCK RP_CORE_CLK
 

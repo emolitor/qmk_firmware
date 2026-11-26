@@ -185,6 +185,48 @@ ifneq ($(findstring RP2040, $(MCU)),)
   FIRMWARE_FORMAT ?= uf2
 endif
 
+ifneq ($(findstring CH32V205, $(MCU)),)
+  # QingKe V3B RISC-V core
+  override MCU = risc-v
+
+  # RV32IMC, no atomic extension. Zicsr/Zifencei are spelled out explicitly
+  # as newer GCC versions split them from the base ISA.
+  MCU_ARCH = rv32imc_zicsr_zifencei
+  MCU_ABI = ilp32
+  MCU_CMODEL = medlow
+
+  ## chip/board settings
+  # - the next two should match the directories in
+  #   <chibios>/os/xhal/ports/$(MCU_PORT_NAME)/$(MCU_SERIES)
+  MCU_FAMILY = WCH
+  MCU_SERIES = CH32V205
+
+  # The port is mainlined in ChibiOS and exists for XHAL only.
+  USE_XHAL = yes
+  CHIBIOS_PORT = RISCV-QINGKE
+  PLATFORM_MK = $(CHIBIOS)/os/xhal/ports/WCH/CH32V205/platform.mk
+
+  # Linker script to use
+  # - it should exist either in
+  #   <chibios>/os/common/startup/RISCV-QINGKE/compilers/GCC/ld/ or <keyboard_dir>/ld/
+  MCU_LDSCRIPT ?= CH32V205xC
+
+  # Startup code to use
+  #  - it should exist in <chibios>/os/common/startup/RISCV-QINGKE/compilers/GCC/mk/
+  MCU_STARTUP ?= ch32v205
+
+  # Board: it should exist either in <chibios>/os/hal/boards/,
+  # <keyboard_dir>/boards/, or drivers/boards/
+  BOARD ?= WCH_CH32V205R_EVT
+
+  USE_FPU ?= no
+
+  # 32KB of RAM. Measured with console, VIA and every stock interface in
+  # use: 540 bytes of the main thread stack, 140 of the interrupts one.
+  USE_PROCESS_STACKSIZE ?= 0x800
+  USE_EXCEPTIONS_STACKSIZE ?= 0x400
+endif
+
 ifneq ($(findstring RP2350, $(MCU)),)
   ## Settings shared between the Cortex-M33 and Hazard3 RISC-V modes
   MCU_FAMILY = RP

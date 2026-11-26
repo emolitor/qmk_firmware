@@ -1,0 +1,10 @@
+{
+    "keyboard_name": "Onekey CH32V205R EVT",
+    "processor": "CH32V205",
+    "bootloader": "custom",
+    "matrix_pins": {
+        "direct": [
+            ["C13"]
+        ]
+    }
+}
