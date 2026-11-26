@@ -61,7 +61,17 @@
  * USB driver system settings.
  */
 #define CH32_USB_USE_USBHS                  TRUE
+/* High speed with USB_HIGH_SPEED_ENABLE = yes in rules.mk, and only then:
+   QMK's descriptors and the controller have to agree on the speeds the
+   device can operate at. */
+#if defined(CH32_USB_USBHS_HIGH_SPEED)
+#error "CH32_USB_USBHS_HIGH_SPEED is set from USB_HIGH_SPEED_ENABLE in rules.mk, do not define it"
+#endif
+#if defined(USB_HIGH_SPEED_ENABLE)
+#define CH32_USB_USBHS_HIGH_SPEED           TRUE
+#else
 #define CH32_USB_USBHS_HIGH_SPEED           FALSE
+#endif
 #if !defined(CH32_USB_USBHS_SOF_INTERRUPT)
 #define CH32_USB_USBHS_SOF_INTERRUPT        FALSE
 #endif

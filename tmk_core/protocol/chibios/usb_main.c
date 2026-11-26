@@ -26,6 +26,7 @@
 #include "usb_device_state.h"
 #include "usb_descriptor.h"
 #include "usb_driver.h"
+#include "usb_high_speed.h"
 #include "usb_types.h"
 
 #ifdef RAW_ENABLE
@@ -80,6 +81,12 @@ static const USBDescriptor *usb_get_descriptor_cb(USBDriver *usbp, uint8_t dtype
 
     static USBDescriptor descriptor;
     descriptor.ud_string = NULL;
+#if defined(USB_HIGH_SPEED_ENABLE)
+    /* The descriptors that depend on the speed of the link. */
+    if (usb_high_speed_get_descriptor(usbp, setup->wValue.hbyte, setup->wValue.lbyte, &descriptor)) {
+        return &descriptor;
+    }
+#endif
     descriptor.ud_size = get_usb_descriptor(setup->wValue.word, setup->wIndex, setup->wLength, (const void **const)&descriptor.ud_string);
 
     if (descriptor.ud_string == NULL) {

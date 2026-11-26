@@ -29,6 +29,10 @@
 #if defined(MCU_WCH)
 // The realtime counter is the core SysTick, clocked like the CPU.
 #    define CPU_CLOCK CH32_HCLK
+
+// The USBHS controller negotiates the speed with the host, see
+// USB_HIGH_SPEED_ENABLE.
+#    define usb_is_high_speed(usbp) usb_lld_is_high_speed(usbp)
 #endif
 
 #if defined(MCU_RP)
