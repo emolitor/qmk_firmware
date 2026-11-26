@@ -76,11 +76,11 @@ static bool __attribute__((__unused__)) receive_report(usb_endpoint_out_lut_t en
  * Returns the proper descriptor
  */
 static const USBDescriptor *usb_get_descriptor_cb(USBDriver *usbp, uint8_t dtype, uint8_t dindex, uint16_t wIndex) {
-    usb_control_request_t *setup = (usb_control_request_t *)usbp->setup;
+    usb_control_request_t *setup = (usb_control_request_t *)usb_setup_packet(usbp);
 
     static USBDescriptor descriptor;
     descriptor.ud_string = NULL;
-    descriptor.ud_size   = get_usb_descriptor(setup->wValue.word, setup->wIndex, setup->wLength, (const void **const)&descriptor.ud_string);
+    descriptor.ud_size = get_usb_descriptor(setup->wValue.word, setup->wIndex, setup->wLength, (const void **const)&descriptor.ud_string);
 
     if (descriptor.ud_string == NULL) {
         return NULL;
@@ -172,14 +172,14 @@ static void usb_event_cb(USBDriver *usbp, usbevent_t event) {
             return;
 
         case USB_EVENT_CONFIGURED:
-            osalSysLockFromISR();
+            usb_event_lock();
             for (int i = 0; i < USB_ENDPOINT_IN_COUNT; i++) {
                 usb_endpoint_in_configure_cb(&usb_endpoints_in[i]);
             }
             for (int i = 0; i < USB_ENDPOINT_OUT_COUNT; i++) {
                 usb_endpoint_out_configure_cb(&usb_endpoints_out[i]);
             }
-            osalSysUnlockFromISR();
+            usb_event_unlock();
             if (last_suspend_state) {
                 usb_event_queue_enqueue(USB_EVENT_WAKEUP);
             }
@@ -191,25 +191,25 @@ static void usb_event_cb(USBDriver *usbp, usbevent_t event) {
             /* Falls into.*/
         case USB_EVENT_RESET:
             usb_event_queue_enqueue(event);
-            chSysLockFromISR();
+            usb_event_lock();
             for (int i = 0; i < USB_ENDPOINT_IN_COUNT; i++) {
                 usb_endpoint_in_suspend_cb(&usb_endpoints_in[i]);
             }
             for (int i = 0; i < USB_ENDPOINT_OUT_COUNT; i++) {
                 usb_endpoint_out_suspend_cb(&usb_endpoints_out[i]);
             }
-            chSysUnlockFromISR();
+            usb_event_unlock();
             return;
 
         case USB_EVENT_WAKEUP:
-            chSysLockFromISR();
+            usb_event_lock();
             for (int i = 0; i < USB_ENDPOINT_IN_COUNT; i++) {
                 usb_endpoint_in_wakeup_cb(&usb_endpoints_in[i]);
             }
             for (int i = 0; i < USB_ENDPOINT_OUT_COUNT; i++) {
                 usb_endpoint_out_wakeup_cb(&usb_endpoints_out[i]);
             }
-            chSysUnlockFromISR();
+            usb_event_unlock();
             usb_event_queue_enqueue(USB_EVENT_WAKEUP);
             return;
 
@@ -234,7 +234,7 @@ static void usb_event_cb(USBDriver *usbp, usbevent_t event) {
 static uint8_t _Alignas(4) control_out_buf[FIXED_CONTROL_ENDPOINT_SIZE]; // Some low level drivers copy a whole control packet regardless of the requested transfer size. Shared by all EP0 OUT handlers; ChibiOS runs one control transfer at a time.
 
 static void set_led_transfer_cb(USBDriver *usbp) {
-    usb_control_request_t *setup = (usb_control_request_t *)usbp->setup;
+    usb_control_request_t *setup = (usb_control_request_t *)usb_setup_packet(usbp);
 
     if (setup->wLength == 2) {
         uint8_t report_id = control_out_buf[0];
@@ -247,7 +247,7 @@ static void set_led_transfer_cb(USBDriver *usbp) {
 }
 
 static bool usb_requests_hook_cb(USBDriver *usbp) {
-    usb_control_request_t *setup = (usb_control_request_t *)usbp->setup;
+    usb_control_request_t *setup = (usb_control_request_t *)usb_setup_packet(usbp);
 
     /* Handle HID class specific requests */
     if ((setup->bmRequestType & (USB_RTYPE_TYPE_MASK | USB_RTYPE_RECIPIENT_MASK)) == (USB_RTYPE_TYPE_CLASS | USB_RTYPE_RECIPIENT_INTERFACE)) {
@@ -298,7 +298,7 @@ static bool usb_requests_hook_cb(USBDriver *usbp) {
     /* Handle the Get_Descriptor Request for HID class, which is not handled by
      * the ChibiOS USB driver */
     if (((setup->bmRequestType & (USB_RTYPE_DIR_MASK | USB_RTYPE_RECIPIENT_MASK)) == (USB_RTYPE_DIR_DEV2HOST | USB_RTYPE_RECIPIENT_INTERFACE)) && (setup->bRequest == USB_REQ_GET_DESCRIPTOR)) {
-        const USBDescriptor *descriptor = usbp->config->get_descriptor_cb(usbp, setup->wValue.lbyte, setup->wValue.hbyte, setup->wIndex);
+        const USBDescriptor *descriptor = usb_get_descriptor_cb(usbp, setup->wValue.lbyte, setup->wValue.hbyte, setup->wIndex);
         if (descriptor == NULL) {
             return false;
         }
@@ -557,9 +557,11 @@ static void set_line_coding_transfer_cb(USBDriver *usbp) {
 }
 
 bool virtser_usb_request_cb(USBDriver *usbp) {
-    if ((usbp->setup[0] & USB_RTYPE_TYPE_MASK) == USB_RTYPE_TYPE_CLASS) { /* bmRequestType */
-        if (usbp->setup[4] == CCI_INTERFACE) {                            /* wIndex (LSB) */
-            switch (usbp->setup[1]) {                                     /* bRequest */
+    const uint8_t *setup = (const uint8_t *)usb_setup_packet(usbp);
+
+    if ((setup[0] & USB_RTYPE_TYPE_MASK) == USB_RTYPE_TYPE_CLASS) { /* bmRequestType */
+        if (setup[4] == CCI_INTERFACE) {                            /* wIndex (LSB) */
+            switch (setup[1]) {                                     /* bRequest */
                 case CDC_GET_LINE_CODING:
                     usbSetupTransfer(usbp, (uint8_t *)&linecoding, sizeof(linecoding), NULL);
                     return true;

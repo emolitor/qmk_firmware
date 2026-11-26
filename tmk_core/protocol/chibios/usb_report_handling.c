@@ -78,7 +78,7 @@ void usb_shared_reset_report(usb_fs_report_t **reports) {
 }
 
 bool usb_get_report_cb(USBDriver *driver) {
-    usb_control_request_t *setup     = (usb_control_request_t *)driver->setup;
+    usb_control_request_t *setup     = (usb_control_request_t *)usb_setup_packet(driver);
     uint8_t                interface = setup->wIndex;
     uint8_t                report_id = setup->wValue.lbyte;
 
@@ -100,7 +100,15 @@ bool usb_get_report_cb(USBDriver *driver) {
         return false;
     }
 
+#if defined(USE_XHAL)
+    /* Not in the USB interrupt here: the transmit complete callback updates
+       the same storage. */
+    osalSysLock();
     report_storage->get_report(report_storage->reports, report_id, &report);
+    osalSysUnlock();
+#else
+    report_storage->get_report(report_storage->reports, report_id, &report);
+#endif
 
     usbSetupTransfer(driver, (uint8_t *)report.data, report.length, NULL);
 
@@ -237,7 +245,7 @@ void usb_idle_task(void) {
 }
 
 bool usb_get_idle_cb(USBDriver *driver) {
-    usb_control_request_t *setup     = (usb_control_request_t *)driver->setup;
+    usb_control_request_t *setup     = (usb_control_request_t *)usb_setup_packet(driver);
     uint8_t                interface = setup->wIndex;
     uint8_t                report_id = setup->wValue.lbyte;
 
@@ -267,7 +275,7 @@ bool usb_get_idle_cb(USBDriver *driver) {
 }
 
 bool usb_set_idle_cb(USBDriver *driver) {
-    usb_control_request_t *setup     = (usb_control_request_t *)driver->setup;
+    usb_control_request_t *setup     = (usb_control_request_t *)usb_setup_packet(driver);
     uint8_t                interface = setup->wIndex;
     uint8_t                report_id = setup->wValue.lbyte;
     uint8_t                idle_rate = setup->wValue.hbyte;

@@ -7,6 +7,8 @@
 #include <hal.h>
 #include <stdint.h>
 
+#include "chibios_config.h"
+
 #include "timer.h"
 
 typedef struct {

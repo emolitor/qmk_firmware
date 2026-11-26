@@ -163,6 +163,11 @@ void usb_endpoint_in_wakeup_cb(usb_endpoint_in_t *endpoint) {
 
 void usb_endpoint_out_wakeup_cb(usb_endpoint_out_t *endpoint) {
     bqResumeX(&endpoint->ibqueue);
+#if defined(USE_XHAL)
+    /* The transfers are cancelled by a suspend and the low level driver
+       withdraws the packet that was waiting: reception is started again. */
+    usb_start_receive(endpoint);
+#endif
 }
 
 void usb_endpoint_in_configure_cb(usb_endpoint_in_t *endpoint) {

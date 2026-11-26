@@ -18,6 +18,17 @@
 #endif
 
 /* USB Low Level driver specific endpoint fields */
+/* The SETUP packet of the control request being served. */
+#if !defined(usb_setup_packet)
+#    define usb_setup_packet(usbp) ((usbp)->setup)
+#endif
+
+/* The USB events callback is called from the USB interrupt, unlocked. */
+#if !defined(usb_event_lock)
+#    define usb_event_lock() osalSysLockFromISR()
+#    define usb_event_unlock() osalSysUnlockFromISR()
+#endif
+
 #if !defined(usb_lld_endpoint_fields)
 #    define usb_lld_endpoint_fields   \
         2,        /* IN multiplier */ \

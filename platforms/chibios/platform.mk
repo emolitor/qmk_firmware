@@ -271,14 +271,40 @@ endif
 # Include ChibiOS makefiles.
 ##############################################################################
 
-# HAL-OSAL files (optional).
-include $(CHIBIOS)/os/hal/hal.mk
-include $(CHIBIOS)/os/oslib/oslib.mk
-include $(CHIBIOS)/os/hal/osal/rt-nil/osal.mk
-# RTOS files (optional).
-include $(CHIBIOS)/os/rt/rt.mk
-# Other files (optional).
-include $(CHIBIOS)/os/hal/lib/streams/streams.mk
+ifeq ($(strip $(USE_XHAL)), yes)
+    # XHAL, selected by the MCU in mcu_selection.mk. It has no OSAL and no
+    # streams module, and brings in the OOP library it is built on.
+    include $(CHIBIOS)/os/xhal/xhal.mk
+    include $(CHIBIOS)/os/oslib/oslib.mk
+    # RTOS files (optional).
+    include $(CHIBIOS)/os/rt/rt.mk
+
+    # QMK does not use the ChibiOS DDEFS variable, where xhal.mk puts the
+    # first of these. The legacy names are those of the channels and streams
+    # interfaces. USE_XHAL selects the XHAL variants of QMK's own code.
+    OPT_DEFS += -DOOP_USE_CHIBIOS -DOOP_USE_LEGACY -DUSE_XHAL
+
+    # The parts of the classic HAL that QMK's USB code is built on and its
+    # USB driver callbacks, on top of XHAL. The classic OSAL and the buffers
+    # queues are in directories that cannot be searched in an XHAL build
+    # (they hold files with the names of XHAL ones): the three files are
+    # named in full for the headers in XHAL_COMPAT_DIR that include them.
+    XHAL_COMPAT_DIR = $(PLATFORM_COMMON_DIR)/xhal
+    OPT_DEFS += -DXHAL_CLASSIC_OSAL_H=\"$(CHIBIOS)/os/hal/osal/rt-nil/osal.h\" \
+                -DXHAL_CLASSIC_HAL_BUFFERS_H=\"$(CHIBIOS)/os/hal/include/hal_buffers.h\" \
+                -DXHAL_CLASSIC_HAL_BUFFERS_C=\"$(CHIBIOS)/os/hal/src/hal_buffers.c\"
+    XHAL_COMPAT_SRC = $(XHAL_COMPAT_DIR)/hal_buffers_xhal.c \
+                      $(XHAL_COMPAT_DIR)/usb_xhal.c
+else
+    # HAL-OSAL files (optional).
+    include $(CHIBIOS)/os/hal/hal.mk
+    include $(CHIBIOS)/os/oslib/oslib.mk
+    include $(CHIBIOS)/os/hal/osal/rt-nil/osal.mk
+    # RTOS files (optional).
+    include $(CHIBIOS)/os/rt/rt.mk
+    # Other files (optional).
+    include $(CHIBIOS)/os/hal/lib/streams/streams.mk
+endif
 
 PLATFORM_SRC = \
         $(STARTUPSRC) \
@@ -287,7 +313,10 @@ PLATFORM_SRC = \
         $(OSALSRC) \
         $(OSLIBSRC) \
         $(HALSRC) \
+        $(XHALSRC) \
+        $(OOPSRC) \
         $(PLATFORMSRC) \
+        $(XHAL_COMPAT_SRC) \
         $(BOARDSRC) \
         $(STREAMSSRC) \
         $(CHIBIOS)/os/various/newlib_bindings/syscalls.c \
@@ -306,7 +335,7 @@ EXTRAINCDIRS += $(CHIBIOS)/os/license \
          $(TOP_DIR)/platforms/chibios/boards/common/configs \
          $(HALCONFDIR) $(CHCONFDIR) \
          $(STARTUPINC) $(KERNINC) $(PORTINC) $(OSALINC) $(OSLIBINC) \
-         $(HALINC) $(PLATFORMINC) $(BOARDINC) $(TESTINC) \
+         $(HALINC) $(XHALINC) $(OOPINC) $(XHAL_COMPAT_DIR) $(PLATFORMINC) $(BOARDINC) $(TESTINC) \
          $(STREAMSINC) $(ALLINC) $(CHIBIOS)/os/various $(COMMON_VPATH)
 
 #

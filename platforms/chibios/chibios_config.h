@@ -21,6 +21,11 @@
 #    define SPLIT_USB_DETECT // Force this on when dedicated pin is not used
 #endif
 
+#if defined(USE_XHAL)
+// Names of the classic ChibiOS HAL that changed in XHAL.
+#    include "xhal_compatibility.h"
+#endif
+
 #if defined(MCU_RP)
 #    define CPU_CLOCK RP_CORE_CLK
 
