@@ -305,7 +305,7 @@ static bool usb_requests_hook_cb(USBDriver *usbp) {
     /* Handle the Get_Descriptor Request for HID class, which is not handled by
      * the ChibiOS USB driver */
     if (((setup->bmRequestType & (USB_RTYPE_DIR_MASK | USB_RTYPE_RECIPIENT_MASK)) == (USB_RTYPE_DIR_DEV2HOST | USB_RTYPE_RECIPIENT_INTERFACE)) && (setup->bRequest == USB_REQ_GET_DESCRIPTOR)) {
-        const USBDescriptor *descriptor = usb_get_descriptor_cb(usbp, setup->wValue.lbyte, setup->wValue.hbyte, setup->wIndex);
+        const USBDescriptor *descriptor = usb_classic_config(usbp)->get_descriptor_cb(usbp, setup->wValue.lbyte, setup->wValue.hbyte, setup->wIndex);
         if (descriptor == NULL) {
             return false;
         }

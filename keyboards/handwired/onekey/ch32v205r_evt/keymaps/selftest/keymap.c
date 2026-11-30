@@ -231,6 +231,11 @@ bool via_command_kb(uint8_t *data, uint8_t length) {
             break;
         case SELFTEST_CMD_STORM_KEYBOARD:
         case SELFTEST_CMD_STORM_RAW:
+            /* The duration is counted in clock cycles in 32 bits. */
+            if ((data[1] == 0U) || (data[1] > 25U)) {
+                data[0] = 0U;
+                break;
+            }
             action_pending   = data[0];
             action_requested = timer_read32();
             storm_length     = (uint32_t)data[1] * 1000U;
@@ -269,6 +274,11 @@ bool via_command_kb(uint8_t *data, uint8_t length) {
     raw_hid_send(data, length);
     return true;
 }
+
+/* The keyboard storm sends the report as it is on an endpoint of its own. */
+#if defined(KEYBOARD_SHARED_EP)
+#    error "the self-test keymap needs the keyboard on its own endpoint"
+#endif
 
 /* One report of the storm, through the function QMK's own reports go. */
 static void storm_send(void) {

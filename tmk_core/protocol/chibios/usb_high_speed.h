@@ -35,6 +35,12 @@
 #        define USB_HIGH_SPEED_POLLING_INTERVAL_US 125
 #    endif
 
+/* A report waits 100 ms at most for the host before the queue of its
+   endpoint is emptied: the host must come more often than that. */
+#    if USB_HIGH_SPEED_POLLING_INTERVAL_US > 32000
+#        error "USB_HIGH_SPEED_POLLING_INTERVAL_US must not be more than 32000"
+#    endif
+
 /**
  * @brief   Descriptors that depend on the speed of the link.
  * @details Device qualifier, other speed configuration, and the configuration

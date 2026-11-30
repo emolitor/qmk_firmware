@@ -78,12 +78,14 @@ typedef struct {
 } USBConfig;
 
 msg_t usb_xhal_start(USBDriver *usbp, const USBConfig *config);
+const USBConfig *usb_xhal_get_config(void);
 void  usb_xhal_stop(USBDriver *usbp);
 void  usb_xhal_setup_transfer(USBDriver *usbp, uint8_t *buf, size_t n, usbcallback_t endcb);
 
 void  usb_xhal_connect_bus(USBDriver *usbp);
 
 #define usbStart(usbp, config) usb_xhal_start(usbp, config)
+#define usb_classic_config(usbp) usb_xhal_get_config()
 #define usbStop(usbp) usb_xhal_stop(usbp)
 
 /* QMK connects to the bus after a start whose result it does not look at:

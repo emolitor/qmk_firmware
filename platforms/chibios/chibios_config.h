@@ -24,6 +24,9 @@
 #if defined(USE_XHAL)
 // Names of the classic ChibiOS HAL that changed in XHAL.
 #    include "xhal_compatibility.h"
+#else
+// The configuration structure the USB driver was started with.
+#    define usb_classic_config(usbp) ((usbp)->config)
 #endif
 
 #if defined(MCU_WCH)

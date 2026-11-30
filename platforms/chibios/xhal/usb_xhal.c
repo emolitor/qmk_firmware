@@ -60,39 +60,46 @@ static const usb_descriptor_t *binder_get_descriptor(void *ip, uint8_t dtype, ui
     return usbcfg->get_descriptor_cb(self->usbp, dtype, dindex, lang);
 }
 
+/* The classic HAL allows a configuration without an event callback. */
+static void binder_event(USBDriver *usbp, usbevent_t event) {
+    if (usbcfg->event_cb != NULL) {
+        usbcfg->event_cb(usbp, event);
+    }
+}
+
 static void binder_reset(void *ip) {
     hal_usb_binder_c *self = (hal_usb_binder_c *)ip;
 
     __usbbnd_reset_impl(ip);
-    usbcfg->event_cb(self->usbp, USB_EVENT_RESET);
+    binder_event(self->usbp, USB_EVENT_RESET);
 }
 
 static void binder_configure(void *ip) {
     hal_usb_binder_c *self = (hal_usb_binder_c *)ip;
 
     __usbbnd_configure_impl(ip);
-    usbcfg->event_cb(self->usbp, USB_EVENT_CONFIGURED);
+    binder_event(self->usbp, USB_EVENT_CONFIGURED);
 }
 
 static void binder_unconfigure(void *ip) {
     hal_usb_binder_c *self = (hal_usb_binder_c *)ip;
 
     __usbbnd_unconfigure_impl(ip);
-    usbcfg->event_cb(self->usbp, USB_EVENT_UNCONFIGURED);
+    binder_event(self->usbp, USB_EVENT_UNCONFIGURED);
 }
 
 static void binder_suspend(void *ip) {
     hal_usb_binder_c *self = (hal_usb_binder_c *)ip;
 
     __usbbnd_suspend_impl(ip);
-    usbcfg->event_cb(self->usbp, USB_EVENT_SUSPEND);
+    binder_event(self->usbp, USB_EVENT_SUSPEND);
 }
 
 static void binder_wakeup(void *ip) {
     hal_usb_binder_c *self = (hal_usb_binder_c *)ip;
 
     __usbbnd_wakeup_impl(ip);
-    usbcfg->event_cb(self->usbp, USB_EVENT_WAKEUP);
+    binder_event(self->usbp, USB_EVENT_WAKEUP);
 }
 
 static const struct hal_usb_binder_vmt binder_vmt = {
@@ -124,16 +131,18 @@ static bool usb_driver_is_serving(USBDriver *usbp) {
 
 /*
  * The device has one configuration. The standard handler accepts any
- * SET_CONFIGURATION, and disables the endpoints before it looks at the
- * request any further: a request it would end up refusing must not get there.
+ * configuration value, and disables the endpoints before it looks at the
+ * value: a request it would end up refusing must not get there. The length
+ * of the request is checked by the standard handler, and the direction bit
+ * means nothing in a request without data.
  */
 static bool usb_is_bad_set_configuration(const uint8_t *req) {
     if (((req[0] & (USB_RTYPE_TYPE_MASK | USB_RTYPE_RECIPIENT_MASK)) != (USB_RTYPE_TYPE_STD | USB_RTYPE_RECIPIENT_DEVICE)) || (req[1] != USB_REQ_SET_CONFIGURATION)) {
         return false;
     }
 
-    /* Host to device, wValue 0 or 1, wIndex and wLength zero. */
-    return ((req[0] & USB_RTYPE_DIR_MASK) != USB_RTYPE_DIR_HOST2DEV) || (req[2] > 1U) || ((req[3] | req[4] | req[5] | req[6] | req[7]) != 0U);
+    /* wValue 0 or 1, wIndex zero. */
+    return (req[2] > 1U) || ((req[3] | req[4] | req[5]) != 0U);
 }
 
 static THD_WORKING_AREA(usb_ep0_wa, USB_XHAL_EP0_THREAD_STACK_SIZE);
@@ -175,7 +184,7 @@ static THD_FUNCTION(usb_ep0_thread, arg) {
 
         /* QMK first, as in the classic HAL. */
         transfer.pending = false;
-        if (usbcfg->requests_hook_cb(usbp)) {
+        if ((usbcfg->requests_hook_cb != NULL) && usbcfg->requests_hook_cb(usbp)) {
             if (!transfer.pending) {
                 /* Claimed without an answer: nothing in QMK does this. The
                    request is refused, the host would wait for it otherwise. */
@@ -210,6 +219,10 @@ static THD_FUNCTION(usb_ep0_thread, arg) {
  * not protected against each other.
  */
 
+const USBConfig *usb_xhal_get_config(void) {
+    return usbcfg;
+}
+
 msg_t usb_xhal_start(USBDriver *usbp, const USBConfig *config) {
     driver_state_t state = usbGetDriverStateX(usbp);
     msg_t          msg;
@@ -222,8 +235,11 @@ msg_t usb_xhal_start(USBDriver *usbp, const USBConfig *config) {
         if (state == USB_ERROR) {
             return HAL_RET_HW_FAILURE;
         }
-        /* The classic HAL allows the call on a started driver, where it
-           replaces the callbacks. */
+        /* The classic HAL allows the call on a driver that is started and
+           not in use by a host, where it replaces the callbacks. */
+        if (state != HAL_DRV_STATE_READY) {
+            return HAL_RET_INV_STATE;
+        }
         usbcfg = config;
         return HAL_RET_SUCCESS;
     }
