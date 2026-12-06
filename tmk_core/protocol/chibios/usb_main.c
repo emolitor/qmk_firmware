@@ -143,6 +143,13 @@ static inline void usb_event_wakeup_handler(void) {
 
 bool last_suspend_state = false;
 
+/* Set from the driver's side when the bus suspends, cleared once a wake-up is
+ * queued. The main loop sets last_suspend_state only when it takes the
+ * SUSPEND event from the queue, which it does not while it waits in the
+ * suspend loop: a reset and a new configuration that end the suspend before
+ * then must still queue a wake-up. */
+static bool suspend_pending = false;
+
 void usb_event_queue_task(void) {
     usbevent_t event;
     while (usb_event_queue_dequeue(&event)) {
@@ -187,12 +194,14 @@ static void usb_event_cb(USBDriver *usbp, usbevent_t event) {
                 usb_endpoint_out_configure_cb(&usb_endpoints_out[i]);
             }
             usb_event_unlock();
-            if (last_suspend_state) {
+            if (last_suspend_state || suspend_pending) {
+                suspend_pending = false;
                 usb_event_queue_enqueue(USB_EVENT_WAKEUP);
             }
             usb_event_queue_enqueue(USB_EVENT_CONFIGURED);
             return;
         case USB_EVENT_SUSPEND:
+            suspend_pending = true;
             /* Falls into.*/
         case USB_EVENT_UNCONFIGURED:
             /* Falls into.*/
@@ -221,6 +230,7 @@ static void usb_event_cb(USBDriver *usbp, usbevent_t event) {
                 usb_endpoint_out_wakeup_cb(&usb_endpoints_out[i]);
             }
             usb_event_unlock();
+            suspend_pending = false;
             usb_event_queue_enqueue(USB_EVENT_WAKEUP);
             return;
 
