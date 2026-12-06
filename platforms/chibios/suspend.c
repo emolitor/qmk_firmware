@@ -31,24 +31,16 @@ void suspend_power_down(void) {
  * FIXME: needs doc
  */
 void suspend_wakeup_init(void) {
-    // clear keyboard state
-    // need to do it manually, because we're running from ISR
-    //  and clear_keyboard() calls print
-    // so only clear the variables in memory
-    // the reports will be sent from main.c afterwards
-    // or if the PC asks for GET_REPORT
-    clear_mods();
-    clear_weak_mods();
-    clear_keys();
-#ifdef MOUSEKEY_ENABLE
-    mousekey_clear();
-#endif /* MOUSEKEY_ENABLE */
-#ifdef PROGRAMMABLE_BUTTON_ENABLE
-    programmable_button_clear();
-#endif /* PROGRAMMABLE_BUTTON_ENABLE */
+    // clear keyboard state, and send it: this runs from the main loop
+    // (usb_event_queue_task), with the bus active again
+    clear_keyboard();
+    // a report sent while the bus was suspended, or just before, may have been
+    // lost: a key released then would stay down on the host, so the keyboard
+    // and extra reports are sent again whatever was sent last (the mouse and
+    // programmable button reports always are)
+    send_keyboard_report_force();
 #ifdef EXTRAKEY_ENABLE
-    host_system_send(0);
-    host_consumer_send(0);
+    host_extra_resend();
 #endif /* EXTRAKEY_ENABLE */
 
     suspend_wakeup_init_quantum();

@@ -223,32 +223,36 @@ void host_mouse_send(report_mouse_t *report) {
     (*driver->send_mouse)(report);
 }
 
-void host_system_send(uint16_t usage) {
-    if (usage == last_system_usage) return;
-    last_system_usage = usage;
-
+static void host_extra_send(uint8_t report_id, uint16_t usage) {
     host_driver_t *driver = host_get_active_driver();
     if (!driver || !driver->send_extra) return;
 
     report_extra_t report = {
-        .report_id = REPORT_ID_SYSTEM,
+        .report_id = report_id,
         .usage     = usage,
     };
     (*driver->send_extra)(&report);
+}
+
+void host_system_send(uint16_t usage) {
+    if (usage == last_system_usage) return;
+    last_system_usage = usage;
+
+    host_extra_send(REPORT_ID_SYSTEM, usage);
 }
 
 void host_consumer_send(uint16_t usage) {
     if (usage == last_consumer_usage) return;
     last_consumer_usage = usage;
 
-    host_driver_t *driver = host_get_active_driver();
-    if (!driver || !driver->send_extra) return;
+    host_extra_send(REPORT_ID_CONSUMER, usage);
+}
 
-    report_extra_t report = {
-        .report_id = REPORT_ID_CONSUMER,
-        .usage     = usage,
-    };
-    (*driver->send_extra)(&report);
+/* Sends the last system and consumer usages again, for a host that may not
+ * have received them. */
+void host_extra_resend(void) {
+    host_extra_send(REPORT_ID_SYSTEM, last_system_usage);
+    host_extra_send(REPORT_ID_CONSUMER, last_consumer_usage);
 }
 
 #ifdef JOYSTICK_ENABLE

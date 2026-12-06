@@ -298,6 +298,9 @@ static uint8_t get_mods_for_report(void) {
     return mods;
 }
 
+/* Set while send_keyboard_report_force() runs. */
+static bool keyboard_report_force = false;
+
 void send_6kro_report(void) {
     keyboard_report->mods = get_mods_for_report();
 
@@ -307,7 +310,7 @@ void send_6kro_report(void) {
     static report_keyboard_t last_report;
 
     /* Only send the report if there are changes to propagate to the host. */
-    if (memcmp(keyboard_report, &last_report, sizeof(report_keyboard_t)) != 0) {
+    if (keyboard_report_force || memcmp(keyboard_report, &last_report, sizeof(report_keyboard_t)) != 0) {
         memcpy(&last_report, keyboard_report, sizeof(report_keyboard_t));
         host_keyboard_send(keyboard_report);
     }
@@ -321,7 +324,7 @@ void send_nkro_report(void) {
     static report_nkro_t last_report;
 
     /* Only send the report if there are changes to propagate to the host. */
-    if (memcmp(nkro_report, &last_report, sizeof(report_nkro_t)) != 0) {
+    if (keyboard_report_force || memcmp(nkro_report, &last_report, sizeof(report_nkro_t)) != 0) {
         memcpy(&last_report, nkro_report, sizeof(report_nkro_t));
         host_nkro_send(nkro_report);
     }
@@ -340,6 +343,18 @@ void send_keyboard_report(void) {
     }
 #endif
     send_6kro_report();
+}
+
+/** rief Send keyboard report, even if it has not changed
+ *
+ * A report sent while the bus was suspended, or just before, may never have
+ * reached the host: the last report sent then says nothing of what the host
+ * believes.
+ */
+void send_keyboard_report_force(void) {
+    keyboard_report_force = true;
+    send_keyboard_report();
+    keyboard_report_force = false;
 }
 
 /**
