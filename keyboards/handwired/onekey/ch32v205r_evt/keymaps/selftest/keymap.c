@@ -26,8 +26,42 @@
  * 0xF7 t o answers with a piece of the descriptor of type t that the device
  *          gives at the speed of the link, from offset o (two bytes): total
  *          size (two bytes), number of bytes that follow, bytes.
+ *
+ * Suspend, resume and reset, see the end of this file:
+ * 0xE0     answers with the bus events counted since start-up, see
+ *          counters_t.
+ * 0xE1 c   the boot record, see boot_record_t. c: 0 answers, 1 clears the
+ *          counters kept in the backup registers, 3 v writes v (two bytes)
+ *          into the keyboard's reset marker register.
+ * 0xE2 s   once the device is suspended, presses the key s seconds later by
+ *          pulling PC13 down, which wakes the host if it allows it; 0
+ *          disarms.
+ * 0xE3 m   F24: m 1 presses it and holds it, 2 presses it and releases it
+ *          when the main loop finds the device suspended, 0 releases it;
+ *          m 3 sends a consumer report with a reserved usage, then 0;
+ *          m 4 releases it as a suspend of the bus loses the release: the
+ *          IN endpoints are suspended, the key is released with the driver
+ *          in the suspended state, then the wake-up event is given to QMK's
+ *          event callback.
+ * 0xE4 n   the event log from event number n (two bytes), see log_entry_t.
+ * 0xE5 n   presses the key through the next n start-ups (20 at most), by
+ *          pulling PC13 down from the matrix initialisation on: a count in
+ *          a backup register that does not depend on the main loop.
+ * 0xE6     does what QK_BOOT does.
+ * 0xE7 c r the idle rate of the raw HID report: c 0 sets it to r, 1 calls
+ *          the suspend and then the wake-up callbacks of the IN endpoints,
+ *          as a suspend and a resume of the bus do; the answer carries the
+ *          rate.
+ * 0xE8 m s detaches from the bus and attaches again while the main loop
+ *          sleeps: m 0 once the bus has been suspended, waiting s seconds
+ *          at most, m 1 after a suspend event given to QMK's event callback.
+ * 0xE9     answers with the Microsoft OS descriptor requests counted, see
+ *          msos_log_t.
+ * 0xEA c   the periodic console lines: c 1 on, 0 off. On by default, off in
+ *          the SELFTEST_MSOS build.
  */
 #include QMK_KEYBOARD_H
+#include "ch32v205r_evt.h"
 #include "print.h"
 #include "raw_hid.h"
 #include "usb_main.h"
@@ -35,6 +69,12 @@
 #include "usb_endpoints.h"
 #include "usb_high_speed.h"
 #include "usb_descriptor.h"
+#include "usb_driver.h"
+#include "usb_report_handling.h"
+#include "eeconfig.h"
+#include "gpio.h"
+#include "suspend.h"
+#include "wait.h"
 
 #define SELFTEST_CMD_TAP 0xF0
 #define SELFTEST_CMD_REBOOT 0xF1
@@ -45,7 +85,27 @@
 #define SELFTEST_CMD_INFO 0xF6
 #define SELFTEST_CMD_DESCRIPTOR 0xF7
 
+#define SELFTEST_CMD_COUNTERS 0xE0
+#define SELFTEST_CMD_BOOT_RECORD 0xE1
+#define SELFTEST_CMD_REMOTE_WAKE 0xE2
+#define SELFTEST_CMD_F24 0xE3
+#define SELFTEST_CMD_LOG 0xE4
+#define SELFTEST_CMD_BOOT_PRESS 0xE5
+#define SELFTEST_CMD_BOOTLOADER 0xE6
+#define SELFTEST_CMD_IDLE 0xE7
+#define SELFTEST_CMD_DETACH 0xE8
+#define SELFTEST_CMD_MSOS_LOG 0xE9
+#define SELFTEST_CMD_CONSOLE 0xEA
+
 #define SELFTEST_STORM_MARK 0xA5
+
+/* The MS OS build leaves the console quiet: a device that keeps sending may
+   not be found idle. */
+#if defined(SELFTEST_MSOS)
+#    define SELFTEST_CONSOLE_DEFAULT false
+#else
+#    define SELFTEST_CONSOLE_DEFAULT true
+#endif
 
 /* Polling interval of the keyboard endpoint at full speed: the default of
    usb_descriptor.c on ChibiOS, which keeps it to itself. */
@@ -219,6 +279,11 @@ static uint16_t descriptor_for_host(uint8_t dtype, const void **address) {
     return get_usb_descriptor((uint16_t)dtype << 8, 0, 0xFFFF, address);
 }
 
+/* The commands 0xE0 to 0xEA, at the end of this file. */
+static bool stage3_command(uint8_t *data, uint8_t length);
+static void stage3_housekeeping(void);
+static bool console_on = SELFTEST_CONSOLE_DEFAULT;
+
 bool via_command_kb(uint8_t *data, uint8_t length) {
     switch (data[0]) {
         case SELFTEST_CMD_TAP:
@@ -269,7 +334,10 @@ bool via_command_kb(uint8_t *data, uint8_t length) {
             break;
         }
         default:
-            return false;
+            if (!stage3_command(data, length)) {
+                return false;
+            }
+            break;
     }
     raw_hid_send(data, length);
     return true;
@@ -381,6 +449,8 @@ void housekeeping_task_user(void) {
     static uint32_t last_stat;
     static uint32_t count;
 
+    stage3_housekeeping();
+
     if (storm != 0) {
         loop_time(false);
         if (timer_elapsed32(storm_requested) < storm_length) {
@@ -396,10 +466,13 @@ void housekeeping_task_user(void) {
 
     if (timer_elapsed32(last_tick) >= 100) {
         last_tick = timer_read32();
-        uprintf("tick %lu led %u\n", (unsigned long)count++, (unsigned)host_keyboard_leds());
+        if (console_on) {
+            uprintf("tick %lu led %u\n", (unsigned long)count, (unsigned)host_keyboard_leds());
+        }
+        count++;
     }
 
-    if (timer_elapsed32(last_stat) >= 1000) {
+    if (console_on && (timer_elapsed32(last_stat) >= 1000)) {
         last_stat = timer_read32();
         uprintf("usb rst %u cfg %u sus %u hs %u\n", bus_resets, configurations, suspends, (unsigned)link_is_high_speed());
     }
@@ -412,6 +485,9 @@ void housekeeping_task_user(void) {
         switch (action) {
             case SELFTEST_CMD_REBOOT:
                 soft_reset_keyboard();
+                break;
+            case SELFTEST_CMD_BOOTLOADER:
+                reset_keyboard();
                 break;
             case SELFTEST_CMD_RESTART_USB:
                 restart_usb_driver(&USB_DRIVER);
@@ -438,5 +514,706 @@ void housekeeping_task_user(void) {
         last_tap = timer_read32();
         taps_pending--;
         tap_code(KC_F24);
+    }
+}
+
+/* ---------------------------------------------------------
+ *              Suspend, resume and reset
+ * ---------------------------------------------------------
+ * The bus events are counted where the XHAL binder of usb_xhal.c sees them:
+ * its default methods and usbWakeupHost() are wrapped at link time, see
+ * rules.mk. The wrappers run with the system lock held, from the USB
+ * interrupt or the endpoint zero thread, except the one of usbWakeupHost(),
+ * which runs in the main loop.
+ */
+
+/* The power control register and the backup registers (RM chapters 2 and
+   4), which the device header does not describe. The ten 16-bit backup data
+   registers sit at 4-byte steps from 0x40006C04 and keep their contents
+   across a system reset; they can be written once PWR_CTLR.DBP is set. The
+   tamper detection of BKP_TPCTLR is never touched: PC13 is the key. */
+#define ST_PWR_CTLR (*(volatile uint32_t *)0x40007000U)
+#define ST_PWR_CTLR_DBP (1U << 8)
+#define ST_BKP_DATAR(n) (*(volatile uint32_t *)(0x40006C00U + (4U * (uint32_t)(n))))
+
+/* The backup registers used here. Register 1 is the reset marker of the
+   keyboard. */
+enum {
+    BKP_MARKER      = 1,
+    BKP_BOOTS       = 2,
+    BKP_BOOTMAGIC   = 3,
+    BKP_FORMATS     = 4,
+    BKP_INITS       = 5,
+    BKP_ERASES      = 6,
+    BKP_PRESS_LEFT  = 7,
+    BKP_PRESS_BOOTS = 8,
+    BKP_SIGNATURE   = 10,
+};
+
+#define BKP_SIGNATURE_VALUE 0x5AA5U
+#define BOOT_PRESS_MAX 20U
+
+/* Reserved in the consumer page. */
+#define SELFTEST_CONSUMER_USAGE 0x00EEU
+
+/* Answer to 0xE0 after the command byte, little endian. */
+typedef struct __attribute__((packed)) {
+    uint16_t bus_resets;      /* Binder events: bus resets, */
+    uint16_t bus_suspends;    /* suspends, */
+    uint16_t bus_wakeups;     /* resumes, */
+    uint16_t configurations;  /* configurations */
+    uint16_t unconfigurations;/* and unconfigurations. */
+    uint16_t wakeup_host;     /* usbWakeupHost() calls. */
+    uint16_t app_wakes;       /* suspend_wakeup_init_user() calls. */
+    uint16_t suspend_resets;  /* Bus resets of a suspended bus. */
+    uint16_t power_downs;     /* Times the main loop entered its suspended loop. */
+    uint16_t wake_presses;    /* Presses of 0xE2. */
+    uint32_t uptime;          /* Milliseconds. */
+    uint8_t  driver_state;    /* State of the USB driver. */
+    uint8_t  status;          /* Device status: bit 1, remote wake-up enabled by the host, */
+    uint8_t  status_suspend;  /* the same at the last suspend. */
+    uint8_t  last_suspend;    /* QMK's last_suspend_state. */
+    uint8_t  high_speed;
+    uint8_t  flags;           /* See COUNTER_FLAG_*. */
+} counters_t;
+
+#define COUNTER_FLAG_CONSOLE 0x01U
+#define COUNTER_FLAG_MSOS 0x02U
+#define COUNTER_FLAG_F24 0x04U
+#define COUNTER_FLAG_PC13 0x08U
+#define COUNTER_FLAG_WAKE_ARMED 0x10U
+#define COUNTER_FLAG_TRANSIENT 0x20U /* Settings in RAM: initialised at every start-up. */
+
+/* Answer to 0xE1 after the command byte. The counts are kept in the backup
+   registers: they survive a system reset, and a power cut only if VBAT
+   stays. */
+typedef struct {
+    uint32_t reset_flags;   /* RCC_RSTSCKR at start-up, before the keyboard cleared it. */
+    uint16_t marker;        /* The keyboard's reset marker register at start-up. */
+    uint16_t boots;         /* Start-ups. */
+    uint16_t bootmagic;     /* bootmagic_reset_eeprom() calls. */
+    uint16_t formats;       /* eeprom_driver_format() calls. */
+    uint16_t inits;         /* eeconfig_init_user() calls: settings initialised. */
+    uint16_t erases;        /* Erases of the settings storage, counted by its backend: 0 without one. */
+    uint16_t press_left;    /* Start-ups still to be pressed through, see 0xE5. */
+    uint16_t press_boots;   /* Start-ups that were pressed through. */
+    uint8_t  flags_cleared; /* The keyboard clears the reset flags at start-up: always 1. */
+    uint8_t  bkp_kept;      /* The backup registers held what an earlier start-up wrote. */
+    uint8_t  bkp_ok;        /* The backup registers keep what is written. */
+    uint8_t  marker_honoured; /* The keyboard acted on the reset marker. */
+} boot_record_t;
+
+/* One entry of the event log, see LOG_*. */
+typedef struct __attribute__((packed)) {
+    uint32_t time; /* Milliseconds. */
+    uint8_t  type;
+    uint8_t  arg;
+} log_entry_t;
+
+enum {
+    LOG_BUS_RESET = 1,
+    LOG_BUS_SUSPEND,   /* arg: device status. */
+    LOG_BUS_WAKEUP,
+    LOG_CONFIGURE,
+    LOG_UNCONFIGURE,
+    LOG_WAKEUP_HOST,   /* arg: driver state. */
+    LOG_APP_WAKE,
+    LOG_POWER_DOWN,
+    LOG_PC13_PRESS,
+    LOG_PC13_RELEASE,
+    LOG_F24_DOWN,
+    LOG_F24_UP,
+    LOG_MSOS,          /* arg: 0 string, 1 compatible IDs, 2 properties, 3 other. */
+    LOG_DETACH,
+    LOG_ATTACH,
+    LOG_INJECTED,      /* arg: 0 IN endpoint callbacks, 1 suspend event, 2 wake-up event. */
+    LOG_BOOTMAGIC,
+    LOG_INIT,
+};
+
+#define LOG_SIZE 64U
+#define LOG_PER_ANSWER 4U
+
+/* Answer to 0xE9 after the command byte. */
+typedef struct {
+    uint16_t string;          /* GET_DESCRIPTOR string 0xEE. */
+    uint16_t compat;          /* Vendor request, device, wIndex 4. */
+    uint16_t properties;      /* Vendor request, interface, wIndex 5. */
+    uint16_t other;           /* Other requests with the vendor code. */
+    uint16_t interfaces;      /* Bit n: the properties of interface n were asked for. */
+    uint16_t last_value;      /* wValue of the last properties request. */
+    uint16_t last_length;     /* wLength of the last properties request. */
+    uint16_t compat_length;   /* wLength of the last compatible IDs request. */
+    uint8_t  built;           /* 1 in the SELFTEST_MSOS build. */
+} msos_log_t;
+
+_Static_assert(sizeof(counters_t) + 1 <= RAW_EPSIZE, "the counters do not fit a raw HID report");
+_Static_assert(sizeof(boot_record_t) + 1 <= RAW_EPSIZE, "the boot record does not fit a raw HID report");
+_Static_assert((LOG_PER_ANSWER * sizeof(log_entry_t)) + 4 <= RAW_EPSIZE, "the log entries do not fit a raw HID report");
+_Static_assert(sizeof(msos_log_t) + 1 <= RAW_EPSIZE, "the MS OS log does not fit a raw HID report");
+
+extern bool last_suspend_state;
+
+static counters_t    counters;
+static boot_record_t boot;
+static msos_log_t    msos;
+static log_entry_t   log_ring[LOG_SIZE];
+static uint16_t      log_count;
+
+static bool     bus_suspended;  /* Since the last binder suspend, until a resume or a reset. */
+static bool     in_power_down;  /* The main loop is in its suspended loop. */
+static uint32_t power_down_start;
+static uint32_t wake_delay;     /* 0xE2, milliseconds; armed while not zero. */
+static bool     pc13_pressed;
+static uint32_t pc13_press_time;
+static bool     boot_pressed;
+static uint8_t  f24_mode;       /* 0xE3. */
+static bool     f24_down;
+static uint8_t  detach_mode;    /* 0xE8, plus one; 0 when none is pending. */
+static uint8_t  detach_seconds;
+
+/* Callers hold the system lock. */
+static void log_event_s(uint8_t type, uint8_t arg) {
+    log_entry_t *entry = &log_ring[log_count % LOG_SIZE];
+
+    entry->time = TIME_I2MS(chVTGetSystemTimeX());
+    entry->type = type;
+    entry->arg  = arg;
+    log_count++;
+}
+
+static void log_event(uint8_t type, uint8_t arg) {
+    chSysLock();
+    log_event_s(type, arg);
+    chSysUnlock();
+}
+
+/* -------- Binder and wake-up counters, wrapped at link time -------- */
+
+void __real___usbbnd_reset_impl(void *ip);
+void __real___usbbnd_suspend_impl(void *ip);
+void __real___usbbnd_wakeup_impl(void *ip);
+void __real___usbbnd_configure_impl(void *ip);
+void __real___usbbnd_unconfigure_impl(void *ip);
+void __real_usbWakeupHost(void *ip);
+void __wrap___usbbnd_reset_impl(void *ip);
+void __wrap___usbbnd_suspend_impl(void *ip);
+void __wrap___usbbnd_wakeup_impl(void *ip);
+void __wrap___usbbnd_configure_impl(void *ip);
+void __wrap___usbbnd_unconfigure_impl(void *ip);
+void __wrap_usbWakeupHost(void *ip);
+
+void __wrap___usbbnd_reset_impl(void *ip) {
+    counters.bus_resets++;
+    if (bus_suspended) {
+        counters.suspend_resets++;
+        bus_suspended = false;
+    }
+    log_event_s(LOG_BUS_RESET, 0);
+    __real___usbbnd_reset_impl(ip);
+}
+
+void __wrap___usbbnd_suspend_impl(void *ip) {
+    counters.bus_suspends++;
+    counters.status_suspend = (uint8_t)USB_DRIVER.status;
+    bus_suspended           = true;
+    log_event_s(LOG_BUS_SUSPEND, (uint8_t)USB_DRIVER.status);
+    __real___usbbnd_suspend_impl(ip);
+}
+
+void __wrap___usbbnd_wakeup_impl(void *ip) {
+    counters.bus_wakeups++;
+    bus_suspended = false;
+    log_event_s(LOG_BUS_WAKEUP, 0);
+    __real___usbbnd_wakeup_impl(ip);
+}
+
+void __wrap___usbbnd_configure_impl(void *ip) {
+    counters.configurations++;
+    log_event_s(LOG_CONFIGURE, 0);
+    __real___usbbnd_configure_impl(ip);
+}
+
+void __wrap___usbbnd_unconfigure_impl(void *ip) {
+    counters.unconfigurations++;
+    log_event_s(LOG_UNCONFIGURE, 0);
+    __real___usbbnd_unconfigure_impl(ip);
+}
+
+void __wrap_usbWakeupHost(void *ip) {
+    counters.wakeup_host++;
+    log_event(LOG_WAKEUP_HOST, (uint8_t)usbGetDriverStateX(&USB_DRIVER));
+    __real_usbWakeupHost(ip);
+}
+
+/* -------- Backup registers -------- */
+
+static void bkp_access(void) {
+    if ((RCC->PB1PCENR & (RCC_PB1PCENR_PWREN | RCC_PB1PCENR_BKPEN)) != (RCC_PB1PCENR_PWREN | RCC_PB1PCENR_BKPEN)) {
+        chSysLock();
+        RCC->PB1PCENR |= RCC_PB1PCENR_PWREN | RCC_PB1PCENR_BKPEN;
+        (void)RCC->PB1PCENR;
+        chSysUnlock();
+    }
+    ST_PWR_CTLR |= ST_PWR_CTLR_DBP;
+}
+
+static uint16_t bkp_read(uint8_t n) {
+    bkp_access();
+    return (uint16_t)ST_BKP_DATAR(n);
+}
+
+static void bkp_write(uint8_t n, uint16_t value) {
+    bkp_access();
+    ST_BKP_DATAR(n) = value;
+}
+
+static void bkp_increment(uint8_t n) {
+    uint16_t value = bkp_read(n);
+
+    if (value != UINT16_MAX) {
+        bkp_write(n, value + 1U);
+    }
+}
+
+/* -------- The key, pressed electrically -------- */
+
+/* The matrix reads PC13 with its pull-up: switching the pull to down reads
+   as the key pressed, without driving the pin. */
+static void pc13_press(void) {
+    gpio_write_pin_low(C13);
+    pc13_pressed    = true;
+    pc13_press_time = timer_read32();
+    log_event(LOG_PC13_PRESS, 0);
+}
+
+static void pc13_release(void) {
+    gpio_write_pin_high(C13);
+    pc13_pressed = false;
+    log_event(LOG_PC13_RELEASE, 0);
+}
+
+/* -------- Microsoft OS 1.0 descriptors, SELFTEST_MSOS build -------- */
+
+#if defined(SELFTEST_MSOS)
+#    define MSOS_VENDOR_CODE 0x20U
+#    define MSOS_PROPERTY_NAME_LENGTH 48U /* "SelectiveSuspendEnabled" and its terminator in UTF-16. */
+#    define MSOS_PROPERTY_SIZE (14U + MSOS_PROPERTY_NAME_LENGTH + 1U)
+#    define MSOS_PROPERTIES_SIZE (10U + MSOS_PROPERTY_SIZE)
+#    define MSOS_COMPAT_SIZE (16U + (24U * TOTAL_INTERFACES))
+
+/* "MSFT100", the vendor code of the requests that follow. */
+static const uint8_t msos_string[18] = {18, 0x03, 'M', 0, 'S', 0, 'F', 0, 'T', 0, '1', 0, '0', 0, '0', 0, MSOS_VENDOR_CODE, 0};
+
+static uint8_t msos_compat[MSOS_COMPAT_SIZE];
+static uint8_t msos_properties[MSOS_PROPERTIES_SIZE];
+
+static void put16(uint8_t *p, uint16_t v) {
+    p[0] = (uint8_t)v;
+    p[1] = (uint8_t)(v >> 8);
+}
+
+static void put32(uint8_t *p, uint32_t v) {
+    put16(p, (uint16_t)v);
+    put16(p + 2, (uint16_t)(v >> 16));
+}
+
+/* Extended compatible IDs: a function section per interface, every ID zero
+   so that Windows keeps its class drivers. Extended properties, the same for
+   every interface: SelectiveSuspendEnabled, REG_BINARY, one byte 1, as the
+   HID installation of input.inf writes it with 0. */
+static void msos_build(void) {
+    static const char name[] = "SelectiveSuspendEnabled";
+    uint8_t          *p;
+
+    put32(&msos_compat[0], MSOS_COMPAT_SIZE);
+    put16(&msos_compat[4], 0x0100U);
+    put16(&msos_compat[6], 4U);
+    msos_compat[8] = TOTAL_INTERFACES;
+    for (uint8_t i = 0; i < TOTAL_INTERFACES; i++) {
+        msos_compat[16U + (24U * i)] = i;
+        msos_compat[17U + (24U * i)] = 1U;
+    }
+
+    put32(&msos_properties[0], MSOS_PROPERTIES_SIZE);
+    put16(&msos_properties[4], 0x0100U);
+    put16(&msos_properties[6], 5U);
+    put16(&msos_properties[8], 1U);
+    p = &msos_properties[10];
+    put32(&p[0], MSOS_PROPERTY_SIZE);
+    put32(&p[4], 3U);
+    put16(&p[8], MSOS_PROPERTY_NAME_LENGTH);
+    for (uint8_t i = 0; i < sizeof(name); i++) {
+        p[10U + (2U * i)] = (uint8_t)name[i];
+        p[11U + (2U * i)] = 0U;
+    }
+    put32(&p[10U + MSOS_PROPERTY_NAME_LENGTH], 1U);
+    p[14U + MSOS_PROPERTY_NAME_LENGTH] = 1U;
+}
+
+/* Called from the endpoint zero thread, before the standard requests. */
+static bool msos_requests_cb(USBDriver *usbp) {
+    const uint8_t *setup  = usb_setup_packet(usbp);
+    uint16_t       value  = (uint16_t)(setup[2] | (setup[3] << 8));
+    uint16_t       index  = (uint16_t)(setup[4] | (setup[5] << 8));
+    uint16_t       length = (uint16_t)(setup[6] | (setup[7] << 8));
+
+    if ((setup[0] == 0x80U) && (setup[1] == USB_REQ_GET_DESCRIPTOR) && (value == 0x03EEU)) {
+        msos.string++;
+        log_event(LOG_MSOS, 0);
+        usbSetupTransfer(usbp, msos_string, MIN(sizeof(msos_string), length), NULL);
+        return true;
+    }
+    if (setup[1] != MSOS_VENDOR_CODE) {
+        return false;
+    }
+    if ((setup[0] == 0xC0U) && (index == 4U)) {
+        msos.compat++;
+        msos.compat_length = length;
+        log_event(LOG_MSOS, 1);
+        usbSetupTransfer(usbp, msos_compat, MIN(sizeof(msos_compat), length), NULL);
+        return true;
+    }
+    if ((setup[0] == 0xC1U) && (index == 5U) && ((uint8_t)value < TOTAL_INTERFACES)) {
+        msos.properties++;
+        msos.interfaces |= (uint16_t)(1U << (uint8_t)value);
+        msos.last_value  = value;
+        msos.last_length = length;
+        log_event(LOG_MSOS, 2);
+        usbSetupTransfer(usbp, msos_properties, MIN(sizeof(msos_properties), length), NULL);
+        return true;
+    }
+    msos.other++;
+    log_event(LOG_MSOS, 3);
+    return false;
+}
+#endif
+
+#if defined(VIRTSER_ENABLE)
+#    include "virtser.h"
+
+/* Built with VIRTSER_ENABLE = yes: every byte received on the virtual serial
+   port is answered with its two hexadecimal digits, as the virtser keymap
+   does, for tests/qmk_virtser_test.ps1. */
+void virtser_recv(const uint8_t ch) {
+    static const char digits[] = "0123456789ABCDEF";
+
+    virtser_send(digits[ch >> 4]);
+    virtser_send(digits[ch & 0x0FU]);
+}
+#endif
+
+/* -------- Start-up -------- */
+
+/* Runs from keyboard_pre_init_kb(), once the keyboard has taken the reset
+   flags and the marker. */
+void keyboard_pre_init_user(void) {
+    boot.reset_flags     = ch32v205r_evt_reset_flags();
+    boot.marker          = ch32v205r_evt_reset_marker();
+    boot.marker_honoured = ch32v205r_evt_after_bootloader_jump();
+    boot.flags_cleared   = 1;
+    boot.bkp_kept        = bkp_read(BKP_SIGNATURE) == BKP_SIGNATURE_VALUE;
+    bkp_write(BKP_SIGNATURE, BKP_SIGNATURE_VALUE);
+    boot.bkp_ok = bkp_read(BKP_SIGNATURE) == BKP_SIGNATURE_VALUE;
+    bkp_increment(BKP_BOOTS);
+
+#if defined(SELFTEST_MSOS)
+    msos.built = 1;
+    msos_build();
+    usb_endpoints_in[USB_ENDPOINT_IN_RAW].usb_requests_cb = msos_requests_cb;
+#endif
+}
+
+/* After the matrix has set its pins up, before bootmagic reads them. */
+void matrix_init_user(void) {
+    uint16_t left = bkp_read(BKP_PRESS_LEFT);
+
+    if (left != 0U) {
+        bkp_write(BKP_PRESS_LEFT, left - 1U);
+        bkp_increment(BKP_PRESS_BOOTS);
+        boot_pressed = true;
+        pc13_press();
+    }
+}
+
+void keyboard_post_init_user(void) {
+    if (boot_pressed) {
+        pc13_release();
+    }
+}
+
+void bootmagic_reset_eeprom(void) {
+    bkp_increment(BKP_BOOTMAGIC);
+    log_event(LOG_BOOTMAGIC, 0);
+    eeconfig_disable();
+}
+
+void eeconfig_init_user(void) {
+    bkp_increment(BKP_INITS);
+    log_event(LOG_INIT, 0);
+}
+
+void __real_eeprom_driver_format(bool erase);
+void __wrap_eeprom_driver_format(bool erase);
+
+void __wrap_eeprom_driver_format(bool erase) {
+    bkp_increment(BKP_FORMATS);
+    __real_eeprom_driver_format(erase);
+}
+
+/* -------- Suspend and wake-up -------- */
+
+void suspend_power_down_user(void) {
+    if (!in_power_down) {
+        in_power_down    = true;
+        power_down_start = timer_read32();
+        counters.power_downs++;
+        log_event(LOG_POWER_DOWN, 0);
+        if (f24_mode == 2U) {
+            /* The release is queued while the device is suspended. */
+            f24_mode = 0;
+            f24_down = false;
+            unregister_code(KC_F24);
+            log_event(LOG_F24_UP, 1);
+        }
+    }
+    if ((wake_delay != 0U) && !pc13_pressed && (timer_elapsed32(power_down_start) >= wake_delay)) {
+        wake_delay = 0;
+        counters.wake_presses++;
+        pc13_press();
+    }
+}
+
+void suspend_wakeup_init_user(void) {
+    counters.app_wakes++;
+    log_event(LOG_APP_WAKE, 0);
+    if (pc13_pressed && !boot_pressed) {
+        pc13_release();
+    }
+}
+
+/* -------- Commands -------- */
+
+/* The IN endpoints as a suspend of the bus leaves them, once their last
+   report has gone. The OUT ones are left alone: their transfers cannot be
+   cancelled from here. */
+static void inject_in_suspend(void) {
+    for (int i = 0; i < USB_ENDPOINT_IN_COUNT; i++) {
+        for (uint8_t t = 0; (t < 100U) && !usb_endpoint_in_is_inactive(&usb_endpoints_in[i]); t++) {
+            wait_ms(1);
+        }
+    }
+    chSysLock();
+    for (int i = 0; i < USB_ENDPOINT_IN_COUNT; i++) {
+        usb_endpoint_in_suspend_cb(&usb_endpoints_in[i]);
+    }
+    log_event_s(LOG_INJECTED, 0);
+    chSysUnlock();
+}
+
+/* And as a resume leaves them. */
+static void inject_in_suspend_and_wakeup(void) {
+    inject_in_suspend();
+    chSysLock();
+    for (int i = 0; i < USB_ENDPOINT_IN_COUNT; i++) {
+        usb_endpoint_in_wakeup_cb(&usb_endpoints_in[i]);
+    }
+    chSysUnlock();
+}
+
+/* The main loop sleeps from the detach to the next configuration: the bus
+   events of the reconnection are queued before it takes the suspend. */
+static void detach_and_attach(uint8_t mode, uint8_t seconds) {
+    uint16_t configurations = counters.configurations;
+    uint32_t start          = timer_read32();
+
+    if (mode == 0U) {
+        uint16_t suspends = counters.bus_suspends;
+
+        while ((counters.bus_suspends == suspends) && (timer_elapsed32(start) < ((uint32_t)seconds * 1000U))) {
+            chThdSleepMilliseconds(1);
+        }
+        if (counters.bus_suspends == suspends) {
+            return;
+        }
+    }
+
+    usbDisconnectBus(&USB_DRIVER);
+    log_event(LOG_DETACH, mode);
+    chThdSleepMilliseconds(50);
+    if (mode == 1U) {
+        /* What the USB interrupt does on a suspend of the bus; no transfer
+           can complete while detached, and the reset that follows the
+           attach cancels the ones that are armed. */
+        chSysLock();
+        usb_xhal_get_config()->event_cb(&USB_DRIVER, USB_EVENT_SUSPEND);
+        log_event_s(LOG_INJECTED, 1);
+        chSysUnlock();
+    }
+    chThdSleepMilliseconds(150);
+    usbConnectBus(&USB_DRIVER);
+    log_event(LOG_ATTACH, mode);
+
+    start = timer_read32();
+    while ((counters.configurations == configurations) && (timer_elapsed32(start) < 3000U)) {
+        chThdSleepMilliseconds(1);
+    }
+    /* The configuration is answered by the endpoint zero thread before the
+       host has finished with the device. */
+    chThdSleepMilliseconds(100);
+}
+
+static bool stage3_command(uint8_t *data, uint8_t length) {
+    (void)length;
+
+    switch (data[0]) {
+        case SELFTEST_CMD_COUNTERS:
+            counters.uptime         = timer_read32();
+            counters.driver_state   = (uint8_t)usbGetDriverStateX(&USB_DRIVER);
+            counters.status         = (uint8_t)USB_DRIVER.status;
+            counters.last_suspend   = last_suspend_state;
+            counters.high_speed     = link_is_high_speed();
+            counters.flags          = (console_on ? COUNTER_FLAG_CONSOLE : 0U) | (pc13_pressed ? COUNTER_FLAG_PC13 : 0U) | (wake_delay != 0U ? COUNTER_FLAG_WAKE_ARMED : 0U);
+#if defined(SELFTEST_MSOS)
+            counters.flags |= COUNTER_FLAG_MSOS;
+#endif
+#if defined(EEPROM_TRANSIENT)
+            counters.flags |= COUNTER_FLAG_TRANSIENT;
+#endif
+            if (f24_down) {
+                counters.flags |= COUNTER_FLAG_F24;
+            }
+            memcpy(&data[1], &counters, sizeof(counters));
+            break;
+        case SELFTEST_CMD_BOOT_RECORD:
+            if (data[1] == 1U) {
+                for (uint8_t n = BKP_BOOTS; n <= BKP_PRESS_BOOTS; n++) {
+                    bkp_write(n, 0);
+                }
+            } else if (data[1] == 3U) {
+                bkp_write(BKP_MARKER, (uint16_t)(data[2] | (data[3] << 8)));
+            }
+            boot.boots       = bkp_read(BKP_BOOTS);
+            boot.bootmagic   = bkp_read(BKP_BOOTMAGIC);
+            boot.formats     = bkp_read(BKP_FORMATS);
+            boot.inits       = bkp_read(BKP_INITS);
+            boot.erases      = bkp_read(BKP_ERASES);
+            boot.press_left  = bkp_read(BKP_PRESS_LEFT);
+            boot.press_boots = bkp_read(BKP_PRESS_BOOTS);
+            memcpy(&data[1], &boot, sizeof(boot));
+            break;
+        case SELFTEST_CMD_REMOTE_WAKE:
+            wake_delay = (uint32_t)data[1] * 1000U;
+            break;
+        case SELFTEST_CMD_F24:
+            if (data[1] == 0U) {
+                f24_mode = 0;
+                f24_down = false;
+                unregister_code(KC_F24);
+                log_event(LOG_F24_UP, 0);
+            } else if (data[1] == 4U) {
+                /* While the bus is suspended the driver is in the state
+                   USB_SUSPENDED, where QMK's send gives up at once and the
+                   report is lost. Windows does not suspend a keyboard that
+                   has a key down: the state is set here for the time of the
+                   release, with the IN endpoints idle. */
+                f24_mode = 0;
+                f24_down = false;
+                inject_in_suspend();
+                chSysLock();
+                USB_DRIVER.state = USB_SUSPENDED;
+                chSysUnlock();
+                unregister_code(KC_F24);
+                chSysLock();
+                USB_DRIVER.state = USB_ACTIVE;
+                chSysUnlock();
+                log_event(LOG_F24_UP, 4);
+                chSysLock();
+                usb_xhal_get_config()->event_cb(&USB_DRIVER, USB_EVENT_WAKEUP);
+                log_event_s(LOG_INJECTED, 2);
+                chSysUnlock();
+            } else if (data[1] == 3U) {
+                /* A consumer report on the shared endpoint, with a usage
+                   that is reserved: the host reads it, nothing acts on it. */
+                host_consumer_send(SELFTEST_CONSUMER_USAGE);
+                host_consumer_send(0);
+            } else {
+                f24_mode = data[1];
+                f24_down = true;
+                register_code(KC_F24);
+                log_event(LOG_F24_DOWN, data[1]);
+            }
+            break;
+        case SELFTEST_CMD_LOG: {
+            uint16_t from  = (uint16_t)(data[1] | (data[2] << 8));
+            uint16_t count = log_count;
+            uint8_t  n     = 0;
+
+            if ((uint16_t)(count - from) > LOG_SIZE) {
+                from = count - LOG_SIZE;
+            }
+            chSysLock();
+            for (; (n < LOG_PER_ANSWER) && (from != count); n++, from++) {
+                memcpy(&data[4U + (n * sizeof(log_entry_t))], &log_ring[from % LOG_SIZE], sizeof(log_entry_t));
+            }
+            chSysUnlock();
+            data[1] = (uint8_t)count;
+            data[2] = (uint8_t)(count >> 8);
+            data[3] = n;
+            break;
+        }
+        case SELFTEST_CMD_BOOT_PRESS:
+            bkp_write(BKP_PRESS_LEFT, MIN(data[1], BOOT_PRESS_MAX));
+            break;
+        case SELFTEST_CMD_BOOTLOADER:
+            action_pending   = data[0];
+            action_requested = timer_read32();
+            break;
+        case SELFTEST_CMD_IDLE: {
+            usb_report_storage_t *storage = usb_endpoints_in[USB_ENDPOINT_IN_RAW].report_storage;
+
+            if (data[1] == 0U) {
+                storage->set_idle(storage->reports, 0, data[2]);
+            } else if (data[1] == 1U) {
+                inject_in_suspend_and_wakeup();
+            }
+            data[2] = storage->get_idle(storage->reports, 0);
+            break;
+        }
+        case SELFTEST_CMD_DETACH:
+            if (data[1] > 1U) {
+                data[0] = 0;
+                break;
+            }
+            detach_mode      = data[1] + 1U;
+            detach_seconds   = data[2];
+            action_requested = timer_read32();
+            break;
+        case SELFTEST_CMD_MSOS_LOG:
+            memcpy(&data[1], &msos, sizeof(msos));
+            break;
+        case SELFTEST_CMD_CONSOLE:
+            console_on = data[1] != 0U;
+            break;
+        default:
+            return false;
+    }
+    return true;
+}
+
+/* Called first in every pass of the main loop, which is not suspended. */
+static void stage3_housekeeping(void) {
+    in_power_down = false;
+
+    /* A press of 0xE2 that the host did not answer with a resume. */
+    if (pc13_pressed && !boot_pressed && (timer_elapsed32(pc13_press_time) >= 1000U)) {
+        pc13_release();
+    }
+
+    if ((detach_mode != 0U) && (timer_elapsed32(action_requested) >= 100)) {
+        uint8_t mode = detach_mode - 1U;
+
+        detach_mode = 0;
+        detach_and_attach(mode, detach_seconds);
     }
 }
