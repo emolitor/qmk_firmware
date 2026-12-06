@@ -72,9 +72,9 @@ __attribute__((weak)) void eeconfig_init_kb(void) {
 }
 
 void eeconfig_init_quantum(void) {
-    nvm_eeconfig_erase();
-
-    eeconfig_enable();
+    // Erases where the storage can be erased, and marks the configuration as
+    // not valid in every case: it stays so until the defaults are written.
+    eeconfig_disable();
 
     debug_config_t debug_config = {0};
     eeconfig_update_debug(&debug_config);
@@ -176,6 +176,10 @@ void eeconfig_init_quantum(void) {
     extern void eeconfig_force_flush_led_matrix(void);
     eeconfig_force_flush_led_matrix();
 #endif // LED_MATRIX_ENABLE
+
+    // Last: if power is lost before this point, the next start-up finds the
+    // configuration not valid and writes the defaults again, all of them.
+    eeconfig_enable();
 }
 
 void eeconfig_init(void) {
