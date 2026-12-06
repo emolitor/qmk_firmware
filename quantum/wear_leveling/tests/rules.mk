@@ -64,3 +64,32 @@ wear_leveling_8byte_SRC := \
 	$(QUANTUM_PATH)/wear_leveling/tests/wear_leveling_8byte.cpp
 wear_leveling_8byte_INC := \
 	$(wear_leveling_common_INC)
+
+# The two-bank backing store under the real algorithm, on a flash model that
+# can cut the power at any operation. The algorithm is compiled through the
+# glue file, which adds a way to forget its RAM as a reset does.
+wear_leveling_banked_DEFS := \
+	$(wear_leveling_common_DEFS) \
+	-DBACKING_STORE_WRITE_SIZE=8 \
+	-DWEAR_LEVELING_BACKING_SIZE=496 \
+	-DWEAR_LEVELING_LOGICAL_SIZE=248
+wear_leveling_banked_SRC := \
+	$(LIB_PATH)/fnv/qmk_fnv_type_validation.c \
+	$(LIB_PATH)/fnv/hash_32a.c \
+	$(LIB_PATH)/fnv/hash_64a.c \
+	$(DRIVER_PATH)/wear_leveling/wear_leveling_banked.c \
+	$(QUANTUM_PATH)/wear_leveling/tests/wear_leveling_banked_glue.c \
+	$(QUANTUM_PATH)/wear_leveling/tests/wear_leveling_banked.cpp
+wear_leveling_banked_INC := \
+	$(wear_leveling_common_INC) \
+	$(DRIVER_PATH)/wear_leveling
+
+# The same tests against a store that retires the old bank before the new one
+# is committed: they must find the loss.
+wear_leveling_banked_unsafe_DEFS := \
+	$(wear_leveling_banked_DEFS) \
+	-DWEAR_LEVELING_BANKED_TEST_UNSAFE_ORDER
+wear_leveling_banked_unsafe_SRC := \
+	$(wear_leveling_banked_SRC)
+wear_leveling_banked_unsafe_INC := \
+	$(wear_leveling_banked_INC)
