@@ -202,3 +202,37 @@ TEST_F(WearLevelingGeneral, WriteFailure_NoSubsequentWrites) {
     wear_leveling_read(0x04, &test_val, sizeof(test_val));
     EXPECT_EQ(test_val, 0x14) << "Readback should come from cache regardless of unlock failure";
 }
+
+/**
+ * This test verifies that a write that failed is not reported as stored when it is repeated: the value is in the cache, not in the backing store.
+ */
+TEST_F(WearLevelingGeneral, WriteFailure_RetryIsNotSuccess) {
+    auto& inst = MockBackingStore::Instance();
+    inst.set_write_callback([](std::uint64_t count, std::uint32_t address) { return false; });
+
+    uint8_t test_val = 0x14;
+    EXPECT_EQ(wear_leveling_write(0x04, &test_val, sizeof(test_val)), WEAR_LEVELING_FAILED) << "Overall write operation should have failed";
+
+    // The backing store works again.
+    inst.set_write_callback([](std::uint64_t count, std::uint32_t address) { return true; });
+
+    EXPECT_EQ(wear_leveling_write(0x04, &test_val, sizeof(test_val)), WEAR_LEVELING_FAILED) << "The same value again should not be reported as written";
+    uint8_t other_val = 0x15;
+    EXPECT_EQ(wear_leveling_write(0x08, &other_val, sizeof(other_val)), WEAR_LEVELING_FAILED) << "The write log may have a gap, nothing should be appended to it";
+    EXPECT_EQ(inst.write_invoke_count(), 1) << "Write should have been invoked once";
+
+    // An erase brings cache and backing store back in step.
+    EXPECT_EQ(wear_leveling_erase(), WEAR_LEVELING_SUCCESS);
+    EXPECT_EQ(wear_leveling_write(0x04, &test_val, sizeof(test_val)), WEAR_LEVELING_SUCCESS) << "Writes should be accepted after an erase";
+    EXPECT_EQ(inst.write_invoke_count(), 2) << "Write should have been invoked a second time";
+
+    // So does reading the backing store again.
+    inst.set_write_callback([](std::uint64_t count, std::uint32_t address) { return false; });
+    EXPECT_EQ(wear_leveling_write(0x08, &other_val, sizeof(other_val)), WEAR_LEVELING_FAILED);
+    inst.set_write_callback([](std::uint64_t count, std::uint32_t address) { return true; });
+    EXPECT_NE(wear_leveling_init(), WEAR_LEVELING_FAILED);
+    EXPECT_EQ(wear_leveling_write(0x08, &other_val, sizeof(other_val)), WEAR_LEVELING_SUCCESS) << "Writes should be accepted after an init";
+    test_val = 0;
+    wear_leveling_read(0x04, &test_val, sizeof(test_val));
+    EXPECT_EQ(test_val, 0x14) << "The value written before the failure should have been read back";
+}

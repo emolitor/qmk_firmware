@@ -71,6 +71,15 @@ bool backing_store_erase(void);
 bool backing_store_write(uint32_t address, backing_store_int_t value);
 bool backing_store_write_bulk(uint32_t address, backing_store_int_t* values, size_t item_count); // weak implementation already provided, optimized implementation can be implemented by driver
 bool backing_store_lock(void);
+
+/**
+ * Tells whether the backing store holds what it presented at initialisation and takes writes.
+ * A store that initialised with a fault it can still be read through returns false: the values stay readable and no write is accepted.
+ * Optional; the default implementation returns true.
+ *
+ * @return true if writes can be accepted
+ */
+bool backing_store_is_writable(void);
 bool backing_store_read(uint32_t address, backing_store_int_t* value);
 bool backing_store_read_bulk(uint32_t address, backing_store_int_t* values, size_t item_count); // weak implementation already provided, optimized implementation can be implemented by driver
 

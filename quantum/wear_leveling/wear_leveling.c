@@ -163,6 +163,7 @@ static struct __attribute__((__aligned__(BACKING_STORE_WRITE_SIZE))) {
     __attribute__((__aligned__(BACKING_STORE_WRITE_SIZE))) uint8_t cache[(WEAR_LEVELING_LOGICAL_SIZE)];
     uint32_t                                                       write_address;
     bool                                                           unlocked;
+    bool                                                           failed; // the cache holds something the backing store does not
 } wear_leveling;
 
 /**
@@ -607,6 +608,10 @@ static wear_leveling_status_t wear_leveling_playback_log(void) {
     } else {
         // Consolidate the cache + write log if required
         status = wear_leveling_consolidate_if_needed();
+        if (status == WEAR_LEVELING_FAILED) {
+            // The whole log was read: the cache is right, it only could not be written back.
+            wear_leveling.failed = true;
+        }
     }
 
     return status;
@@ -620,11 +625,14 @@ wear_leveling_status_t wear_leveling_init(void) {
 
     // Reset the cache
     wear_leveling_clear_cache();
+    wear_leveling.failed = false;
 
     // Initialise the backing store
     if (!backing_store_init()) {
-        // If it failed, clear the cache and return with failure
+        // If it failed, clear the cache and return with failure.
+        // The cache does not hold what the backing store does: no write is accepted.
         wear_leveling_clear_cache();
+        wear_leveling.failed = true;
         return WEAR_LEVELING_FAILED;
     }
 
@@ -633,14 +641,25 @@ wear_leveling_status_t wear_leveling_init(void) {
     if (status == WEAR_LEVELING_FAILED) {
         // If it failed, clear the cache and return with failure
         wear_leveling_clear_cache();
+        wear_leveling.failed = true;
         return status;
     }
 
     status = wear_leveling_playback_log();
     if (status == WEAR_LEVELING_FAILED) {
-        // If it failed, clear the cache and return with failure
-        wear_leveling_clear_cache();
+        // If it failed, clear the cache and return with failure -- unless the log was read and only the consolidation
+        // that followed failed: the values stay readable. No write is accepted in either case.
+        if (!wear_leveling.failed) {
+            wear_leveling_clear_cache();
+        }
+        wear_leveling.failed = true;
         return status;
+    }
+
+    // A backing store that came up with a fault is read, not written: without this a write of the value the cache
+    // already holds would be reported as stored.
+    if (!backing_store_is_writable()) {
+        wear_leveling.failed = true;
     }
 
     return status;
@@ -669,6 +688,9 @@ wear_leveling_status_t wear_leveling_erase(void) {
         ret &= (wear_leveling_lock() != STATUS_FAILURE);
     }
 
+    // The cache is empty now. The backing store is too, unless the erase failed.
+    wear_leveling.failed = !ret;
+
     return ret ? WEAR_LEVELING_SUCCESS : WEAR_LEVELING_FAILED;
 }
 
@@ -684,6 +706,14 @@ wear_leveling_status_t wear_leveling_write(const uint32_t address, const void *v
     wl_dprintf("Write ");
     wl_dump(address, value, length);
 
+    // Once a write has failed the cache is ahead of the backing store, and the
+    // write log may have a gap: "no change compared to the cache" no longer
+    // means that the value is stored. Nothing more is accepted until the
+    // backing store has been erased or read again.
+    if (wear_leveling.failed) {
+        return WEAR_LEVELING_FAILED;
+    }
+
     // Skip write if there's no change compared to the current cached value
     if (memcmp(value, &wear_leveling.cache[address], length) == 0) {
         return true;
@@ -696,6 +726,7 @@ wear_leveling_status_t wear_leveling_write(const uint32_t address, const void *v
     backing_store_lock_status_t lock_status = wear_leveling_unlock();
     if (lock_status == STATUS_FAILURE) {
         wear_leveling_lock();
+        wear_leveling.failed = true;
         return WEAR_LEVELING_FAILED;
     }
 
@@ -724,6 +755,10 @@ wear_leveling_status_t wear_leveling_write(const uint32_t address, const void *v
         }
     }
 
+    if (status == WEAR_LEVELING_FAILED) {
+        wear_leveling.failed = true;
+    }
+
     return status;
 }
 
@@ -742,6 +777,13 @@ wear_leveling_status_t wear_leveling_read(const uint32_t address, void *value, s
     wl_dprintf("Read  ");
     wl_dump(address, value, length);
     return WEAR_LEVELING_SUCCESS;
+}
+
+/**
+ * Weak implementation of the writable query: a backing store that initialised can be written.
+ */
+__attribute__((weak)) bool backing_store_is_writable(void) {
+    return true;
 }
 
 /**
