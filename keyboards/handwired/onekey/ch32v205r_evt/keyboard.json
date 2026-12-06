@@ -2,6 +2,7 @@
     "keyboard_name": "Onekey CH32V205R EVT",
     "processor": "CH32V205",
     "bootloader": "custom",
+    "bootloader_instructions": "Flash through the debug header with a WCH-Link: there is no bootloader, QK_BOOT resets the MCU",
     "matrix_pins": {
         "direct": [
             ["C13"]
