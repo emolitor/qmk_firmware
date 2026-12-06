@@ -3,8 +3,9 @@
 
 #pragma once
 
-/* Room for the dynamic keymap and its macros in the RAM backed settings. */
-#define TRANSIENT_EEPROM_SIZE 1024
+/* Four bytes of the settings for the counter that the storage commands write
+   (0xD5 in keymap.c). */
+#define EECONFIG_USER_DATA_SIZE 4
 
 /* The USB driver counts the IN packets that were not ready when the host
    asked for them: the storm commands report it. */

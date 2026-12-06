@@ -59,6 +59,27 @@
  *          msos_log_t.
  * 0xEA c   the periodic console lines: c 1 on, 0 off. On by default, off in
  *          the SELFTEST_MSOS build.
+ *
+ * Settings storage, see the end of this file:
+ * 0xD0     answers with the state of the two-bank store, see storage_info_t.
+ * 0xD1     checks every page of the committed generation: pages that do not
+ *          hold what they should (two bytes), then the store's fault.
+ * 0xD2     does what QK_CLEAR_EEPROM does, through the function the key
+ *          reaches.
+ * 0xD3 s n f  the storm of 0xF4 for s seconds with n saves in it, one every
+ *          50 ms; with f 1 the saves go on until one consolidates. Refused
+ *          (first byte of the answer 0) if the saves, 31 more with f 1, do
+ *          not fit in the storm. The timings are read with 0xD4, which also
+ *          says what was left undone, the storm with 0xF5.
+ * 0xD4 c n the save timings, see save_stats_t. c: 0 answers, 1 clears them,
+ *          2 makes n saves first (64 at most): the answer leaves when they
+ *          are done, about 0.2 s later for 64.
+ * (0xD2 answers when the request is taken; a storm in progress delays it.)
+ * 0xD5 c v a counter of four bytes in the settings, written with a checked
+ *          call: c 0 reads it, 1 writes v. The answer: the status of the
+ *          write (0 failed, 1 success, 2 consolidated; 0xFF nothing was
+ *          written), the counter as the settings hold it now, the duration
+ *          of the write. Only 1 and 2 mean that v is stored.
  */
 #include QMK_KEYBOARD_H
 #include "ch32v205r_evt.h"
@@ -75,6 +96,10 @@
 #include "gpio.h"
 #include "suspend.h"
 #include "wait.h"
+#include "process_quantum.h"
+#include "wear_leveling.h"
+#include "wear_leveling_banked.h"
+#include "nvm_eeprom_eeconfig_internal.h"
 
 #define SELFTEST_CMD_TAP 0xF0
 #define SELFTEST_CMD_REBOOT 0xF1
@@ -96,6 +121,13 @@
 #define SELFTEST_CMD_DETACH 0xE8
 #define SELFTEST_CMD_MSOS_LOG 0xE9
 #define SELFTEST_CMD_CONSOLE 0xEA
+
+#define SELFTEST_CMD_STORAGE_INFO 0xD0
+#define SELFTEST_CMD_STORAGE_SCAN 0xD1
+#define SELFTEST_CMD_STORAGE_CLEAR 0xD2
+#define SELFTEST_CMD_STORAGE_STORM 0xD3
+#define SELFTEST_CMD_STORAGE_SAVES 0xD4
+#define SELFTEST_CMD_STORAGE_COUNTER 0xD5
 
 #define SELFTEST_STORM_MARK 0xA5
 
@@ -282,6 +314,9 @@ static uint16_t descriptor_for_host(uint8_t dtype, const void **address) {
 /* The commands 0xE0 to 0xEA, at the end of this file. */
 static bool stage3_command(uint8_t *data, uint8_t length);
 static void stage3_housekeeping(void);
+static bool storage_command(uint8_t *data, uint8_t length);
+static void storage_storm_task(void);
+static void storage_clear_key(void);
 static bool console_on = SELFTEST_CONSOLE_DEFAULT;
 
 bool via_command_kb(uint8_t *data, uint8_t length) {
@@ -454,6 +489,7 @@ void housekeeping_task_user(void) {
     if (storm != 0) {
         loop_time(false);
         if (timer_elapsed32(storm_requested) < storm_length) {
+            storage_storm_task();
             storm_send();
             return;
         }
@@ -491,6 +527,9 @@ void housekeeping_task_user(void) {
                 break;
             case SELFTEST_CMD_RESTART_USB:
                 restart_usb_driver(&USB_DRIVER);
+                break;
+            case SELFTEST_CMD_STORAGE_CLEAR:
+                storage_clear_key();
                 break;
             default:
                 memset(&stats, 0, sizeof(stats));
@@ -583,6 +622,7 @@ typedef struct __attribute__((packed)) {
 #define COUNTER_FLAG_PC13 0x08U
 #define COUNTER_FLAG_WAKE_ARMED 0x10U
 #define COUNTER_FLAG_TRANSIENT 0x20U /* Settings in RAM: initialised at every start-up. */
+#define COUNTER_FLAG_UNSAFE_ORDER 0x40U /* The SELFTEST_UNSAFE_ORDER build: a power cut can lose the settings. */
 
 /* Answer to 0xE1 after the command byte. The counts are kept in the backup
    registers: they survive a system reset, and a power cut only if VBAT
@@ -1080,6 +1120,9 @@ static bool stage3_command(uint8_t *data, uint8_t length) {
 #if defined(EEPROM_TRANSIENT)
             counters.flags |= COUNTER_FLAG_TRANSIENT;
 #endif
+#if defined(WEAR_LEVELING_BANKED_TEST_UNSAFE_ORDER)
+            counters.flags |= COUNTER_FLAG_UNSAFE_ORDER;
+#endif
             if (f24_down) {
                 counters.flags |= COUNTER_FLAG_F24;
             }
@@ -1196,6 +1239,218 @@ static bool stage3_command(uint8_t *data, uint8_t length) {
             console_on = data[1] != 0U;
             break;
         default:
+            return storage_command(data, length);
+    }
+    return true;
+}
+
+/* -------- Settings storage -------- */
+
+/* Answer to 0xD0 after the command byte: wear_leveling_banked_info_t with
+   the counts cut to 16 bits. */
+typedef struct __attribute__((packed)) {
+    uint32_t sequence;        /* Of the committed generation, 0 if there is none. */
+    uint8_t  active;          /* Its bank, 0xFF if there is none. */
+    uint8_t  fault;           /* WEAR_LEVELING_BANKED_OK or the first fault. */
+    uint8_t  slots;           /* Write log entries of the committed generation. */
+    uint8_t  empty;           /* The committed generation has no data page. */
+    uint8_t  boot_state[2];   /* What each bank held at start-up: 0 blank, 1 valid, 2 anything else. */
+    uint8_t  boot_torn;       /* Log pages found programmed but not valid at start-up. */
+    uint8_t  boot_ties;
+    uint16_t commits;         /* Since start-up, like the counts that follow. */
+    uint16_t repacks;
+    uint16_t retire_failures;
+    uint16_t erases;          /* Sector erases. */
+    uint16_t programs;        /* Page programs. */
+    uint8_t  slots_total;     /* Write log entries of a generation. */
+    uint8_t  counter_address; /* Where the counter of 0xD5 is in the settings. */
+    uint16_t logical_size;
+} storage_info_t;
+
+/* Answer to 0xD4 after the command byte. A save is a write of the counter of
+   0xD5, one more than it was. Times are in periods of the realtime counter. */
+typedef struct __attribute__((packed)) {
+    uint16_t saves;
+    uint16_t failed;
+    uint16_t consolidated;         /* Saves that ended a generation. */
+    uint8_t  last_status;
+    uint8_t  storm_left;           /* Saves of 0xD3 still to be made. */
+    uint32_t shortest;
+    uint32_t longest;              /* Of the saves that did not consolidate. */
+    uint32_t total;
+    uint32_t longest_consolidated; /* Of those that did. */
+    uint8_t  force_pending;        /* 0xD3 with f 1: no save has consolidated yet. */
+} save_stats_t;
+
+_Static_assert(sizeof(storage_info_t) + 1 <= RAW_EPSIZE, "the storage information does not fit a raw HID report");
+_Static_assert(sizeof(save_stats_t) + 1 <= RAW_EPSIZE, "the save timings do not fit a raw HID report");
+_Static_assert((EECONFIG_USER_DATA_SIZE) == 4, "the counter of 0xD5 is the user data block");
+
+#define STORAGE_COUNTER_ADDRESS ((uint32_t)(uintptr_t)EECONFIG_USER_DATABLOCK)
+#define STORAGE_SAVES_MAX 64U
+#define STORAGE_STORM_INTERVAL 50U
+
+static save_stats_t save_stats;
+static uint8_t      storage_storm_left;
+static bool         storage_storm_force;
+static uint32_t     storage_storm_last;
+
+/* A checked write of the counter. */
+static wear_leveling_status_t storage_counter_write(uint32_t value, uint32_t *duration) {
+    rtcnt_t                start  = chSysGetRealtimeCounterX();
+    wear_leveling_status_t status = wear_leveling_write(STORAGE_COUNTER_ADDRESS, &value, sizeof(value));
+
+    *duration = (uint32_t)(chSysGetRealtimeCounterX() - start);
+    return status;
+}
+
+static uint32_t storage_counter_read(void) {
+    uint32_t value = 0;
+
+    wear_leveling_read(STORAGE_COUNTER_ADDRESS, &value, sizeof(value));
+    return value;
+}
+
+static wear_leveling_status_t storage_save(void) {
+    uint32_t               duration;
+    wear_leveling_status_t status = storage_counter_write(storage_counter_read() + 1U, &duration);
+
+    save_stats.saves++;
+    save_stats.last_status = (uint8_t)status;
+    save_stats.total += duration;
+    if ((save_stats.shortest == 0U) || (duration < save_stats.shortest)) {
+        save_stats.shortest = duration;
+    }
+    if (status == WEAR_LEVELING_FAILED) {
+        save_stats.failed++;
+    } else if (status == WEAR_LEVELING_CONSOLIDATED) {
+        save_stats.consolidated++;
+        if (duration > save_stats.longest_consolidated) {
+            save_stats.longest_consolidated = duration;
+        }
+    } else if (duration > save_stats.longest) {
+        save_stats.longest = duration;
+    }
+    return status;
+}
+
+/* In every pass of the main loop during a storm, before its report. */
+static void storage_storm_task(void) {
+    if ((storage_storm_left == 0U) || (timer_elapsed32(storage_storm_last) < STORAGE_STORM_INTERVAL)) {
+        return;
+    }
+    storage_storm_last = timer_read32();
+    storage_storm_left--;
+    switch (storage_save()) {
+        case WEAR_LEVELING_FAILED:
+            storage_storm_left = 0;
+            break;
+        case WEAR_LEVELING_CONSOLIDATED:
+            storage_storm_force = false;
+            break;
+        default:
+            /* One more until a generation ends, which its last entry does. */
+            if (storage_storm_force && (storage_storm_left == 0U) && (save_stats.saves < (STORAGE_SAVES_MAX + (WEAR_LEVELING_BANKED_SLOTS) + 1U))) {
+                storage_storm_left = 1;
+            }
+            break;
+    }
+}
+
+/* What the key does, with the record of a press. */
+static void storage_clear_key(void) {
+    keyrecord_t record = {.event = {.pressed = true, .type = KEY_EVENT, .time = timer_read()}};
+
+    process_quantum(QK_CLEAR_EEPROM, &record);
+}
+
+static bool storage_command(uint8_t *data, uint8_t length) {
+    (void)length;
+
+    switch (data[0]) {
+        case SELFTEST_CMD_STORAGE_INFO: {
+            const wear_leveling_banked_info_t *banked = wear_leveling_banked_info();
+            storage_info_t                     answer = {
+                                    .sequence        = banked->sequence,
+                                    .active          = banked->active,
+                                    .fault           = banked->fault,
+                                    .slots           = banked->slots,
+                                    .empty           = banked->empty,
+                                    .boot_state      = {banked->boot_state[0], banked->boot_state[1]},
+                                    .boot_torn       = banked->boot_torn,
+                                    .boot_ties       = banked->boot_ties,
+                                    .commits         = banked->commits,
+                                    .repacks         = banked->repacks,
+                                    .retire_failures = banked->retire_failures,
+                                    .erases          = (uint16_t)banked->erases,
+                                    .programs        = (uint16_t)banked->programs,
+                                    .slots_total     = (WEAR_LEVELING_BANKED_SLOTS),
+                                    .counter_address = (uint8_t)STORAGE_COUNTER_ADDRESS,
+                                    .logical_size    = (WEAR_LEVELING_LOGICAL_SIZE),
+            };
+            memcpy(&data[1], &answer, sizeof(answer));
+            break;
+        }
+        case SELFTEST_CMD_STORAGE_SCAN: {
+            uint16_t bad = wear_leveling_banked_scan();
+
+            data[1] = (uint8_t)bad;
+            data[2] = (uint8_t)(bad >> 8);
+            data[3] = wear_leveling_banked_info()->fault;
+            break;
+        }
+        case SELFTEST_CMD_STORAGE_CLEAR:
+            action_pending   = data[0];
+            action_requested = timer_read32();
+            break;
+        case SELFTEST_CMD_STORAGE_STORM:
+            /* The saves must fit in the storm, with those a consolidation may
+               still need, and belong to no other storm. */
+            if ((storm != 0U) || (action_pending != 0U) || (data[1] == 0U) || (data[1] > 25U) || (data[2] > STORAGE_SAVES_MAX) || ((((uint32_t)data[2] + ((data[3] != 0U) ? (WEAR_LEVELING_BANKED_SLOTS) + 1U : 0U) + 1U) * STORAGE_STORM_INTERVAL) > ((uint32_t)data[1] * 1000U))) {
+                data[0] = 0U;
+                break;
+            }
+            memset(&save_stats, 0, sizeof(save_stats));
+            storage_storm_left  = data[2];
+            storage_storm_force = data[3] != 0U;
+            if (storage_storm_force && (storage_storm_left == 0U)) {
+                storage_storm_left = 1;
+            }
+            storage_storm_last = timer_read32();
+            action_pending     = SELFTEST_CMD_STORM_RAW;
+            action_requested   = timer_read32();
+            storm_length       = (uint32_t)data[1] * 1000U;
+            break;
+        case SELFTEST_CMD_STORAGE_SAVES:
+            if (data[1] == 1U) {
+                memset(&save_stats, 0, sizeof(save_stats));
+            } else if (data[1] == 2U) {
+                for (uint8_t n = MIN(data[2], STORAGE_SAVES_MAX); n > 0U; n--) {
+                    if (storage_save() == WEAR_LEVELING_FAILED) {
+                        break;
+                    }
+                }
+            }
+            save_stats.storm_left    = storage_storm_left;
+            save_stats.force_pending = storage_storm_force;
+            memcpy(&data[1], &save_stats, sizeof(save_stats));
+            break;
+        case SELFTEST_CMD_STORAGE_COUNTER: {
+            uint8_t  status   = 0xFFU;
+            uint32_t duration = 0;
+            uint32_t value;
+
+            if (data[1] == 1U) {
+                memcpy(&value, &data[2], sizeof(value));
+                status = (uint8_t)storage_counter_write(value, &duration);
+            }
+            value   = storage_counter_read();
+            data[1] = status;
+            memcpy(&data[2], &value, sizeof(value));
+            memcpy(&data[6], &duration, sizeof(duration));
+            break;
+        }
+        default:
             return false;
     }
     return true;
@@ -1203,7 +1458,16 @@ static bool stage3_command(uint8_t *data, uint8_t length) {
 
 /* Called first in every pass of the main loop, which is not suspended. */
 static void stage3_housekeeping(void) {
+    static uint32_t erases_counted;
+    uint32_t        erases = wear_leveling_banked_info()->erases;
+
     in_power_down = false;
+
+    /* The erases of the settings storage, those of the start-up included. */
+    if (erases != erases_counted) {
+        bkp_write(BKP_ERASES, (uint16_t)(bkp_read(BKP_ERASES) + (erases - erases_counted)));
+        erases_counted = erases;
+    }
 
     /* A press of 0xE2 that the host did not answer with a resume. */
     if (pc13_pressed && !boot_pressed && (timer_elapsed32(pc13_press_time) >= 1000U)) {

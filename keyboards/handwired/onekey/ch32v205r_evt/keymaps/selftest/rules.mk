@@ -36,3 +36,10 @@ endif
 ifneq ($(strip $(SELFTEST_SERIAL)),)
     OPT_DEFS += -DSERIAL_NUMBER=\"$(strip $(SELFTEST_SERIAL))\"
 endif
+
+# SELFTEST_UNSAFE_ORDER = yes: the two-bank store erases the old bank before
+# it commits the new one (test only, the negative control of the power-cut
+# series in tests/qmk_storage.py). The image says so in the flags of 0xE0.
+ifeq ($(strip $(SELFTEST_UNSAFE_ORDER)), yes)
+    OPT_DEFS += -DWEAR_LEVELING_BANKED_TEST_UNSAFE_ORDER
+endif
