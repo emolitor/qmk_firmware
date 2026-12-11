@@ -30,6 +30,7 @@
 #define CH32_IRQ_USART2_PRIORITY            6
 #define CH32_IRQ_USART3_PRIORITY            6
 #define CH32_IRQ_USART4_PRIORITY            6
+#define CH32_IRQ_USBFS_PRIORITY             5
 #define QINGKE_ST_IRQ_PRIORITY              4
 
 /*
@@ -45,8 +46,14 @@
 #define CH32_SIO_USE_USART8                 FALSE
 
 /*
- * USB driver system settings: none yet, the CH32X035 USB driver is not
- * written (its USBFS controller, PC16/PC17).
+ * USB driver system settings: the full-speed USBFS controller on PC16 (D-)
+ * and PC17 (D+), clocked by the HSI whatever the HB clock. The board is
+ * powered from VBUS, 5V. QMK does not use the start of frame events.
  */
+#define CH32_USB_USE_USBFS                  TRUE
+#define CH32_USB_USBFS_VDD_5V               TRUE
+#if !defined(CH32_USB_USBFS_SOF_NOTIFY)
+#define CH32_USB_USBFS_SOF_NOTIFY           FALSE
+#endif
 
 #endif /* XMCUCONF_H */

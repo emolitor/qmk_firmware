@@ -72,4 +72,5 @@ INCLUDE rules.ld
    offsets from the start of the flash, which is where the image is linked. */
 ASSERT(ORIGIN(flash0) == 0, "the settings region is given as an offset from address 0")
 ASSERT(ORIGIN(flash0) + LENGTH(flash0) == __wear_leveling_offset__, "the settings region must follow the code flash")
-ASSERT(__wear_leveling_offset__ % 4k == 0 && __wear_leveling_size__ == 2 * 4k, "the settings region is two banks of 4k")
+/* A bank starts on an erase sector of 1k, the flash driver checks no more. */
+ASSERT(__wear_leveling_offset__ % 1k == 0 && __wear_leveling_size__ == 2 * 4k, "the settings region is two banks of 4k, on 1k sectors")
