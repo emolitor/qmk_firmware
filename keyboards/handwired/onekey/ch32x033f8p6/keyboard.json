@@ -1,0 +1,11 @@
+{
+    "keyboard_name": "Onekey CH32X033F8P6",
+    "processor": "CH32X033",
+    "bootloader": "custom",
+    "bootloader_instructions": "Flash through the debug pads (PC18 SWDIO, PC19 SWCLK) with a WCH-Link: QK_BOOT resets the MCU",
+    "matrix_pins": {
+        "direct": [
+            ["A4"]
+        ]
+    }
+}
